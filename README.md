@@ -1,28 +1,28 @@
 # BloodCode+
 
-Лёгкий, независимый и **100% совместимый с upstream** набор хирургических патчей для компилятора языка программирования **Blood** (`anomalyco/blood`, базовая версия `v0.0.28`).
+A lightweight, modular, and **100% upstream-compatible** surgical patch stack for the **Blood** programming language compiler (`anomalyco/blood`, targeting `v0.0.28`).
 
-- **Никакого кастомного синтаксиса:** любой код, написанный под `BloodCode+`, остаётся валидным официальным Blood.
-- **Никаких поломок форматов `store_v2` / `ir`:** патчи изолированы по директориям `compiler/` и легко переносятся на новые релизы.
-- **Не ломает системный `blood`:** ставится рядом в отдельную папку (`~/.blood-code-plus`) и включается через `BLOOD_HOME`.
+- **Zero custom syntax:** every program written for `BloodCode+` remains 100% valid upstream Blood.
+- **Zero format breaks:** `store_v2` and `ir` binary formats stay untouched; each patch is isolated to its own `compiler/` area for clean rebasing across releases.
+- **Non-destructive install:** installs side-by-side in `~/.blood-code-plus` and activates via `BLOOD_HOME`, leaving your system `blood` untouched.
 
 ---
 
-## Что входит в `patches/` (5 независимых патчей, ~48 КБ)
+## Included Patches (`patches/`, 5 independent patches, ~48 KB total)
 
-| Патч | Область компилятора | Что улучшает | Измеренный эффект |
+| Patch | Compiler Area | What It Improves | Measured Impact |
 |---|---|---|---|
-| `0001-resolve-near_bound-...patch` | `compiler/resolve/` | Добавляет fuzzy/prefix/сокращённый поиск в `did you mean` при `unbound_name` внутри того же модуля | `std.time.secs` / `scnds` / `std.f64.power` / `std.bytes.find_by`: **4/4** `NO HINT -> точная подсказка` |
-| `0002-lint-fix-ungate-...patch` | `compiler/lint/` | Включает overlay-верифицированный автофикс `blood lint --fix` для read-borrow `needless_clone` | Автоматически убирает лишний `.clone()` у параметров с проверкой компилятором |
-| `0003-drive-verdicts-...patch` | `compiler/drive/test_run/` | Включает изолированный кеш вердиктов тестов для `--engine vm` | Повторный `blood test --engine vm`: **38–40× быстрее** (3658 -> 96 мс), правка 1 строки: **10.4× быстрее** |
-| `0004-emit-fp-add-opt-in-...patch` | `compiler/emit/` + `compiler/drive/env_knobs.blood` | Добавляет opt-in `BLOOD_FP_CONTRACT=fast\|reassoc` для аппаратных FMA и AVX2 FP-векторизации (по умолчанию `off` — строгий IEEE-754) | N-Body: **−16.1%** (45 FMA, 5% от Rust); векторный поиск на чистом Blood: **−32.6%** (12 AVX2 `%ymm` FMA) |
-| `0005-own-diag-emit-explicit-...patch` | `compiler/own/` | Точная диагностика `LinearCopy` при попытке дублировать `linear`-значение (`.to_owned()`/`.clone()`) вместо ложного совета про `<T: std.Clone>` | Убирает зацикливание ИИ-агентов и разработчиков на линейных типах |
+| `0001-resolve-near_bound-...patch` | `compiler/resolve/` | Adds same-parent abbreviation, prefix, and 2-edit fuzzy `did you mean` suggestions on `unbound_name` | `std.time.secs` / `scnds` / `std.f64.power` / `std.bytes.find_by`: **4/4** `NO HINT -> exact suggestion` |
+| `0002-lint-fix-ungate-...patch` | `compiler/lint/` | Ungates overlay-verified `blood lint --fix` autofix for read-borrow `needless_clone` advice | Automatically strips redundant `.clone()` on borrowed arguments and re-verifies compilation |
+| `0003-drive-verdicts-...patch` | `compiler/drive/test_run/` | Enables isolated test verdict caching for `--engine vm` (keyed separately from `.Auto`/native) | Repeat `blood test --engine vm`: **38–40× faster** (`3658 ms -> 96 ms`); 1-line leaf edit: **10.4× faster** |
+| `0004-emit-fp-add-opt-in-...patch` | `compiler/emit/` + `compiler/drive/env_knobs.blood` | Adds opt-in `BLOOD_FP_CONTRACT=fast\|reassoc` for hardware FMA (`contract`) and AVX2/NEON FP reductions (`reassoc contract`), with strict IEEE-754 (`off`) preserved by default | N-Body (10M): **−16.1%** (45 FMA insns, within 5% of Rust); pure-Blood cosine search: **−32.6%** (12 AVX2 `%ymm` FMA) |
+| `0005-own-diag-emit-explicit-...patch` | `compiler/own/` | Emits explicit `LinearCopy` guidance when attempting to duplicate a `linear` value (`.to_owned()`/`.clone()`) instead of misleading `<T: std.Clone>` fallback text | Eliminates confusing diagnostic loops on linear types for both humans and AI agents |
 
 ---
 
-## Быстрая установка (1 команда)
+## Quick Install (1 command)
 
-Требования: `git`, установленный официальный `blood` (`v0.0.28`, нужен для первичной сборки) и `clang 16+` + `lld`.
+**Prerequisites:** `git`, official `blood` (`v0.0.28`, used as the bootstrap compiler), and `clang 16+` + `lld`.
 
 ```bash
 git clone https://github.com/DENX380/BloodCode-plus.git
@@ -32,44 +32,44 @@ source ~/.blood-code-plus/activate.sh
 blood --version
 ```
 
-### Полезные опции `./install.sh`
+### Useful `./install.sh` Options
 
 ```bash
-# Применить только выбранные патчи (например, ускорение VM-тестов + FMA)
+# Apply only selected patches (e.g. VM test cache + opt-in FMA/AVX2)
 ./install.sh --only 0003,0004
 
-# Проверить, что патчи чисто ложатся на новый тег Blood, без сборки
+# Dry-run: verify all patches apply cleanly onto a newer Blood tag without building
 ./install.sh --tag v0.0.29 --dry-run
 
-# Собрать на новом релизе Blood в свою папку
+# Build against a newer release into a custom directory
 ./install.sh --tag v0.0.29 --out ~/my-blood-plus
 
-# Сборка из уже скачанного локального клона anomalyco/blood (без сети)
+# Offline build from an existing local anomalyco/blood clone
 ./install.sh --source /path/to/blood --tag v0.0.28
 ```
 
 ---
 
-## Ручное применение (без скрипта, 4 команды)
+## Manual Application (without `install.sh`, 4 commands)
 
-Если нужны только сами `.patch`-файлы:
+If you prefer applying the raw `.patch` files directly:
 
 ```bash
-# 1. Склонировать официальный Blood нужной версии
+# 1. Shallow-clone upstream Blood at the target release tag
 git clone --depth 1 --branch v0.0.28 https://github.com/anomalyco/blood.git
 cd blood
 
-# 2. Наложить все 5 патчей (или любой один из них)
-git am --3way /путь/к/BloodCode+/patches/*.patch
+# 2. Apply all 5 patches (or any individual patch)
+git am --3way /path/to/BloodCode-plus/patches/*.patch
 
-# 3. Собрать пропатченный компилятор и его std-store
+# 3. Build the self-hosted compiler and seal its matching std-store
 mkdir -p ../blood-code-plus/bin
 blood build --release blood.drive.main -o ../blood-code-plus/blood-custom
 ln -sf ../blood-custom ../blood-code-plus/bin/blood
 ../blood-code-plus/blood-custom build --std-store ../blood-code-plus/std-store
 ln -s "$(dirname "$(readlink -f "$(command -v blood)")")/share" ../blood-code-plus/share
 
-# 4. Включить в текущей сессии терминала
+# 4. Activate in the current shell
 export BLOOD_HOME="$PWD/../blood-code-plus"
 export PATH="$BLOOD_HOME/bin:$PATH"
 blood --version
@@ -77,23 +77,23 @@ blood --version
 
 ---
 
-## Использование режима FMA / AVX2 (Патч 0004)
+## Using Hardware FMA / SIMD Math Mode (Patch 0004)
 
-По умолчанию `BloodCode+` сохраняет строгую детерминированную IEEE-754 арифметику (`BLOOD_FP_CONTRACT=off`).  
-Для числовых, ML и научных `--release`-сборок можно включить аппаратное ускорение:
+By default, `BloodCode+` preserves upstream Blood's strict deterministic IEEE-754 floating-point semantics (`BLOOD_FP_CONTRACT=off`).  
+For numerical, scientific, game physics, or ML `--release` builds, opt in via environment variable:
 
 ```bash
-# Аппаратные FMA-инструкции (сохраняет семантику NaN/Inf)
+# Hardware FMA instructions (preserves IEEE-754 NaN/Inf/signed-zero semantics)
 BLOOD_FP_CONTRACT=fast blood build --release -o my_app
 
-# FMA + переассоциация для полной AVX2/NEON-векторизации сумм и скалярных произведений
+# Hardware FMA + FP reassociation for full AVX2/NEON vector reductions
 BLOOD_FP_CONTRACT=reassoc blood build --release -o my_app
 ```
 
-Кеш объектных файлов автоматически изолирован между `off`, `fast` и `reassoc`.
+Object caches are automatically key-isolated across `off`, `fast`, and `reassoc`.
 
 ---
 
-## Откат / удаление
+## Reverting / Uninstalling
 
-Системный `blood` не изменяется. Чтобы вернуться на официальную сборку, достаточно открыть новый терминал (или сделать `unset BLOOD_HOME`) и при желании удалить `~/.blood-code-plus`.
+Your system `blood` installation is never modified. To switch back to stock Blood, simply open a new terminal (or run `unset BLOOD_HOME`) and optionally delete `~/.blood-code-plus`.
