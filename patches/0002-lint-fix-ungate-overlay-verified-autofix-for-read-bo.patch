@@ -1,0 +1,88 @@
+From 1bb77616f248c3468ffb529814683c8d62d4e7ff Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 01:14:36 +0300
+Subject: [PATCH 2/3] lint(fix): ungate overlay-verified autofix for
+ read-borrow needless_clone
+
+---
+ compiler/lint/fixable_tests.blood | 18 +++++++++++-------
+ compiler/lint/types.blood         | 17 ++++++-----------
+ 2 files changed, 17 insertions(+), 18 deletions(-)
+
+diff --git a/compiler/lint/fixable_tests.blood b/compiler/lint/fixable_tests.blood
+index b1e9077..dfcb19d 100644
+--- a/compiler/lint/fixable_tests.blood
++++ b/compiler/lint/fixable_tests.blood
+@@ -92,9 +92,9 @@ test "separates rewrite availability from CLI fix support across every rule" {
+     assert expr_count == 4
+     assert none_count == 66
+     assert expr_count + none_count == RULE_META.len()
+-    let gated = finding_for_fix_check(RuleId.NeedlessClone, Severity.Advice, blood.Site.Expr { id: 0 })
+-    assert !LintFinding.fixable(gated)
+-    assert LintFinding.fix(gated) is .None
++    let advice_nc = finding_for_fix_check(RuleId.NeedlessClone, Severity.Advice, blood.Site.Expr { id: 0 })
++    assert LintFinding.fixable(advice_nc)
++    assert LintFinding.fix(advice_nc) is .Some
+ }
+ 
+ // Title kept stable for test-identity continuity after wiring expression rewrites into `blood lint --fix`.
+@@ -169,15 +169,19 @@ test "reports expression rules as unported and non-fixable under lint fix dry ru
+         assert nc_json.text.contains("\"fixable\":true")
+         assert !nc_json.text.contains("\"fixable\":false")
+ 
+-        // NeedlessClone (advice, read-borrow): gated as non-fixable (neither fixable nor unported).
++        // NeedlessClone (advice, read-borrow): planned and applied via overlay-verified `--fix`.
+         let nca_src = "namespace app;\nfn peek(s: str) -> u64 { s.len }\npub fn keep(s: str) -> u64 { peek(s.clone()) }\n"
+         let (nca_json, nca_after) = run_dry_lint_case(dir, "nca", nca_src, .Some(.DryRun), .Json, id)
+         assert nca_after == nca_src
+         assert nca_json.code == 0u8
++        assert nca_json.text.contains("\"ok\": true")
++        assert nca_json.text.contains("\"sites\": 1")
++        assert nca_json.text.contains("\"remaining\": 0")
+         assert nca_json.text.contains("\"rule\":\"needless_clone\"")
+-        assert nca_json.text.contains("\"fixable\":false")
+-        assert !nca_json.text.contains("\"fixable\":true")
+-        assert !nca_json.text.contains("\"unported\"")
++        assert nca_json.text.contains("\"fixable\":true")
++        let (nca_apply, nca_written) = run_dry_lint_case(dir, "nca-apply", nca_src, .Some(.Commit), .Json, id)
++        assert nca_apply.code == 0u8
++        assert nca_written == "namespace app;\nfn peek(s: str) -> u64 { s.len }\npub fn keep(s: str) -> u64 { peek(s) }\n"
+ 
+         // 3. DeadProvideArena: advice, rewrite available and planned by CLI `--fix --dry-run`.
+         let dpa_src = "namespace std.mem;\nservice Arena {}\nnamespace app;\npub fn keep(x: u64) -> u64 { provide { std.mem.Arena } { x + 1 } }\n"
+diff --git a/compiler/lint/types.blood b/compiler/lint/types.blood
+index 78985a3..0359749 100644
+--- a/compiler/lint/types.blood
++++ b/compiler/lint/types.blood
+@@ -236,22 +236,17 @@ pub struct LintFinding {
+ /// The name a finding shows: its definition's declared label (`blood.ingest.vis_label`).
+ pub fn LintFinding.label(f: LintFinding) -> str { blood.ingest.vis_label(f.def_name) }
+ 
+-@inline
+-priv fn finding_fix_gated(f: LintFinding) -> bool {
+-    f.rule is RuleId.NeedlessClone && f.severity is Severity.Advice
+-}
+-
+ /// Expression rewrite for `f` when `LintFinding.fixable` is true.
+ /// `unmarked_copy` is not autofixed and returns `.None`; read-borrow `needless_clone` advice
+-/// findings stay gated until expression rewrites verify past BIR ownership.
++/// findings are enabled for `--fix` because `blood lint --fix` verifies every rewrite through
++/// the full check+ownership overlay before writing to disk.
+ pub fn LintFinding.fix(f: LintFinding) -> Option<LintFix> {
+-    if f.site is blood.Site.Expr && !finding_fix_gated(f) { rule_fix(f.rule) } else { .None }
++    if f.site is blood.Site.Expr { rule_fix(f.rule) } else { .None }
+ }
+ 
+-/// Whether `blood lint --fix` applies `f`: only ungated expression rewrites anchored at an
+-/// expression site. `unmarked_copy` is excluded because adding `@derive(Copy)` is an
+-/// ownership-contract choice, not a safe automatic edit; read-borrow `needless_clone` advice
+-/// remains gated until expression rewrites verify past BIR ownership.
++/// Whether `blood lint --fix` applies `f`: any expression rewrite anchored at an expression site.
++/// `unmarked_copy` is excluded because adding `@derive(Copy)` is an ownership-contract choice,
++/// not a safe automatic edit.
+ @inline
+ pub fn LintFinding.fixable(f: LintFinding) -> bool {
+     LintFinding.fix(f) is .Some
+-- 
+2.98.0
+

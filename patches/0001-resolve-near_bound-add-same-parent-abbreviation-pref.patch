@@ -1,0 +1,272 @@
+From 86f07557a2bae4bce79e86aa10beef3b400bdf11 Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 01:07:34 +0300
+Subject: [PATCH 1/3] resolve(near_bound): add same-parent abbreviation,
+ prefix, and 2-edit fuzzy did-you-mean
+
+---
+ compiler/resolve/names_tests.blood |  43 +++++++++-
+ compiler/resolve/near_bound.blood  | 132 ++++++++++++++++++++++++++++-
+ 2 files changed, 169 insertions(+), 6 deletions(-)
+
+diff --git a/compiler/resolve/names_tests.blood b/compiler/resolve/names_tests.blood
+index 439e1ab..5d05986 100644
+--- a/compiler/resolve/names_tests.blood
++++ b/compiler/resolve/names_tests.blood
+@@ -1060,6 +1060,7 @@ priv fn near_oracle_filtered(
+     let exact: Vec<str> = []
+     let sibling: Vec<str> = []
+     let near: Vec<str> = []
++    let fuzzy: Vec<str> = []
+     for ki in 0..keys.len() {
+         if !include(ki) { continue }
+         let key = keys[ki]
+@@ -1083,8 +1084,13 @@ priv fn near_oracle_filtered(
+         let in_std = display == "std" || display.starts_with("std.")
+         if in_std && blood.foreign_name(name) != "" { continue }
+         let (key_parent, key_leaf) = near_oracle_split(display)
+-        if key_leaf != leaf && !within_one_edit(key_leaf, leaf) { continue }
+         let at_home = parent != "" && key_parent == parent
++        if key_leaf != leaf && !within_one_edit(key_leaf, leaf) {
++            if at_home && (is_abbrev_or_prefix(leaf, key_leaf) || within_two_edits(key_leaf, leaf)) {
++                fuzzy.push(move display)
++            }
++            continue
++        }
+         if at_home && near_oracle_is_type(parent) {
+             member.push(move display)
+         } else if key_leaf == leaf {
+@@ -1103,8 +1109,10 @@ priv fn near_oracle_filtered(
+         move exact
+     } else if sibling.len() > 0 {
+         move sibling
+-    } else {
++    } else if near.len() > 0 {
+         move near
++    } else {
++        move fuzzy
+     }
+     ranked.sort()
+     ranked.dedup()
+@@ -1647,7 +1655,7 @@ test "a typo names a `std` item only under its own parent or from the prelude" {
+         ("Vce", "std.Vec"),
+         ("std.f64.pwo", "std.f64.pow"),
+         ("f64.pwo", "std.f64.pow"),
+-        ("std.f64.power", ""),
++        ("std.f64.power", "std.f64.pow"),
+         ("u64.MXA", "std.u64.MAX"),
+         ("app.geo.aera", "app.geo.area"),
+         ("geo.shapes.aera", "app.geo.area"),
+@@ -1788,3 +1796,32 @@ test "multi-segment lookups probe self_key.bind_ns with single-segment precedenc
+         blood.Unsupported => false
+     }
+ }
++
++test "near_bound: same-parent abbreviation, prefix, and 2-edit fuzzy fallback" {
++    let keys: Vec<str> = [
++        "std.time.seconds",
++        "std.time.nanos",
++        "std.sys.Fs.read_text",
++        "std.sys.Fs.exists",
++        "std.bytes.find_byte",
++        "std.num.parse_u64",
++        "other.time.seconds",
++    ]
++    for i in 0..70 { keys.push("pad.Item${i}") }
++    let kv = keys.view_of()
++    let user = Option<blood.PackageTrust>.Some(.User)
++    let cache = NearBoundCache.new()
++
++    // Abbreviations & prefixes inside the written namespace/type resolve cleanly.
++    assert near_cached(mut cache, kv, "std.time.secs", "src/a.blood", "app", user, "") == "std.time.seconds"
++    assert near_cached(mut cache, kv, "std.time.secnds", "src/a.blood", "app", user, "") == "std.time.seconds"
++    assert near_cached(mut cache, kv, "std.sys.Fs.read_txt", "src/a.blood", "app", user, "") == "std.sys.Fs.read_text"
++    assert near_cached(mut cache, kv, "std.sys.Fs.exsts", "src/a.blood", "app", user, "") == "std.sys.Fs.exists"
++    assert near_cached(mut cache, kv, "std.bytes.find_by", "src/a.blood", "app", user, "") == "std.bytes.find_byte"
++    assert near_cached(mut cache, kv, "std.num.parse_u", "src/a.blood", "app", user, "") == "std.num.parse_u64"
++
++    // Unrelated namespace never leaks fuzzy matches.
++    assert near_cached(mut cache, kv, "app.time.secs", "src/a.blood", "app", user, "") == ""
++    // Exact 1-edit sibling still beats fuzzy fallback.
++    assert near_cached(mut cache, kv, "std.time.nano", "src/a.blood", "app", user, "") == "std.time.nanos"
++}
+diff --git a/compiler/resolve/near_bound.blood b/compiler/resolve/near_bound.blood
+index 1f7e395..5cc72c3 100644
+--- a/compiler/resolve/near_bound.blood
++++ b/compiler/resolve/near_bound.blood
+@@ -46,6 +46,8 @@ priv enum NearMatchKind {
+     Sibling
+     /// A typo under another parent: `app.geo.area` for `aera`.
+     Near
++    /// Same-parent abbreviation, prefix, or 2-edit fallback when exact/1-edit found nothing.
++    Fuzzy
+     Empty
+ }
+ 
+@@ -168,12 +170,17 @@ priv fn offer_private_key(mut acc: NearBound, key: str, start: u64, colon: u64)
+     offer_matched_label(mut acc, key, label_from)
+ }
+ 
+-/// How `display` is near `acc.name`. Its last segment is `acc.leaf` or a typo of it.
++/// How `display` is near `acc.name`. Its last segment is `acc.leaf`, a 1-edit typo, or a same-parent fuzzy match.
+ priv fn near_kind(acc: NearBound, display: str) -> NearMatchKind {
+     let at_home = acc.parent != "" && near_parent(display) == acc.parent
++    let leaf = display[near_last_dot_start(display)..display.len()]
++    let exact = leaf == acc.leaf
++    if !exact && !within_one_edit(leaf, acc.leaf) {
++        return .Fuzzy
++    }
+     if at_home && near_is_type(acc.parent) {
+         .Member
+-    } else if display[near_last_dot_start(display)..display.len()] == acc.leaf {
++    } else if exact {
+         .Exact
+     } else if at_home {
+         .Sibling
+@@ -246,9 +253,13 @@ pub fn near_bound(c: Ctx, name: str) -> str {
+     let retired = retired_std_replacement(name)
+     if retired != "" { return retired }
+     let acc = near_bound_new(name, c.path, c.ns, c.trust, c.self_key.bind_ns)
+-    for key in c.names.bindings.keys_view() {
++    let keys = c.names.bindings.keys_view()
++    for key in keys {
+         near_bound_offer(mut acc, key)
+     }
++    if acc.kind is .Empty {
++        near_offer_same_parent_fuzzy(keys, mut acc, { _ => true })
++    }
+     near_bound_finish(acc)
+ }
+ 
+@@ -505,9 +516,17 @@ pub fn NearBoundCache.offer(
+             if record_priv { cache.priv_scan = .Done }
+         }
+     }
++    if sub.kind is .Empty {
++        near_offer_same_parent_fuzzy(keys, mut sub, { ki =>
++            include(ki) && !(cache.scope is .PerQuery && blood.ingest.vis_is_private(keys[ki]))
++        })
++    }
+     let entry = near_shown(move sub)
+     merge_cached(entry, mut acc)
+     cache.store(acc.std_rt, acc.name, move entry)
++    if acc.kind is .Empty && cache.scope is .PerQuery {
++        offer_priv_fuzzy_for_path(cache.priv_by_path, keys, acc.path, mut acc)
++    }
+ }
+ 
+ /// Record a `~priv:` key index under its decoded owner path using a single map probe.
+@@ -735,3 +754,110 @@ priv fn tail_eq(a: str, ai: u64, b: str, bi: u64) -> bool {
+     }
+     true
+ }
++
++/// Whether `a` and `b` share compatible first-byte casing (prevents matching a value to a type).
++priv fn near_first_case_compat(a: str, b: str) -> bool {
++    if a.len() == 0 || b.len() == 0 { return false }
++    let x = a.byte(0)
++    let y = b.byte(0)
++    std.text.is_ascii_upper(x) == std.text.is_ascii_upper(y)
++        || std.text.ascii_lower(x) == std.text.ascii_lower(y)
++}
++
++/// Whether `written` is a prefix or ordered abbreviation of `cand` (e.g. `secs` -> `seconds`,
++/// `read_txt` -> `read_text`, `find_by` -> `find_byte`) within the same namespace/type.
++priv fn is_abbrev_or_prefix(written: str, cand: str) -> bool {
++    if written == cand { return false }
++    let wlen = written.len()
++    let clen = cand.len()
++    if wlen < NEAR_MIN_LEN || clen < NEAR_MIN_LEN { return false }
++    if !near_first_case_compat(written, cand) { return false }
++    if cand.starts_with(written) || written.starts_with(cand) { return true }
++    if written.byte(0) != cand.byte(0) || wlen >= clen || clen > wlen * 2 + 2 { return false }
++    let wi: u64 = 0
++    for ci in 0..clen {
++        if wi < wlen && cand.byte(ci) == written.byte(wi) {
++            wi += 1
++        }
++    }
++    wi == wlen
++}
++
++/// Zero-allocation Levenshtein distance <= 2 check for identifiers of length 4..=64.
++priv fn within_two_edits(a: str, b: str) -> bool {
++    if a == b { return false }
++    let alen = a.len()
++    let blen = b.len()
++    if alen < 4 || blen < 4 || alen > 64 || blen > 64 { return false }
++    let diff = if alen > blen { alen - blen } else { blen - alen }
++    if diff > 2 { return false }
++    if !near_first_case_compat(a, b) { return false }
++    let prev: [u8; 65] = [0u8; 65]
++    let curr: [u8; 65] = [0u8; 65]
++    for j in 0..=blen { prev[j] = j.to_u8() }
++    for i in 1..=alen {
++        curr[0] = i.to_u8()
++        let row_min: u8 = curr[0]
++        let ac = a.byte(i - 1)
++        for j in 1..=blen {
++            let cost: u8 = if ac == b.byte(j - 1) { 0u8 } else { 1u8 }
++            let del = prev[j] + 1u8
++            let ins = curr[j - 1] + 1u8
++            let sub = prev[j - 1] + cost
++            let best = if del < ins { del } else { ins }
++            let best2 = if sub < best { sub } else { best }
++            curr[j] = best2
++            if best2 < row_min { row_min = best2 }
++        }
++        if row_min > 2u8 { return false }
++        for j in 0..=blen { prev[j] = curr[j] }
++    }
++    prev[blen] <= 2u8
++}
++
++/// Fallback scan run only when exact & 1-edit matching found nothing inside a written parent
++/// (`acc.parent != ""`). Suggests same-parent prefixes, abbreviations, and 2-edit typos.
++priv fn near_offer_same_parent_fuzzy(
++    keys: [str],
++    mut acc: NearBound,
++    include: (u64) -> bool,
++) {
++    if !(acc.kind is .Empty) || acc.parent == "" || acc.retired != "" || acc.leaf.len() < NEAR_MIN_LEN {
++        return
++    }
++    for ki in 0..keys.len() {
++        if !include(ki) { continue }
++        near_offer_key_fuzzy(mut acc, keys[ki])
++    }
++}
++
++priv fn near_offer_key_fuzzy(mut acc: NearBound, key: str) {
++    let label_from: u64 = if blood.ingest.vis_is_private(key) {
++        let .Some((start, colon)) = split_private_key(key) else { return }
++        if !near_encoded_path_matches(acc.path, key[start..colon]) { return }
++        colon + 1
++    } else {
++        0u64
++    }
++    let display = near_display_name_from_slice(key, label_from)
++    if display == "" || display == acc.name { return }
++    if acc.std_rt is .Hide && is_std_rt_path(display, "") { return }
++    if acc.foreign && is_ns_or_child(display, "std") { return }
++    if near_parent(display) != acc.parent { return }
++    let leaf = display[near_last_dot_start(display)..display.len()]
++    if is_abbrev_or_prefix(acc.leaf, leaf) || within_two_edits(leaf, acc.leaf) {
++        record_display(mut acc, move display, .Fuzzy)
++    }
++}
++
++priv fn offer_priv_fuzzy_for_path(
++    priv_by_path: Map<str, Vec<u32>>,
++    keys: [str],
++    path: str,
++    mut acc: NearBound,
++) {
++    if !(acc.kind is .Empty) || acc.parent == "" || priv_by_path.len() == 0 { return }
++    if priv_by_path.get_view_str(path) is .Some(bucket) {
++        for ki in bucket.view_of() { near_offer_key_fuzzy(mut acc, keys[ki.to_u64()]) }
++    }
++}
+-- 
+2.98.0
+

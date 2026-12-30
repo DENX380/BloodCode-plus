@@ -1,0 +1,84 @@
+From 8936fa73c9a999ca2fb389e7153913d4f837cbc5 Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 02:08:20 +0300
+Subject: [PATCH] own(diag): emit explicit LinearCopy guidance when duplicating
+ a linear value
+
+---
+ compiler/own/check.blood        |  5 +++++
+ compiler/own/check/calls.blood  |  2 ++
+ compiler/own/diag.blood         |  1 +
+ compiler/own/strict_tests.blood | 12 ++++++++++++
+ 4 files changed, 20 insertions(+)
+
+diff --git a/compiler/own/check.blood b/compiler/own/check.blood
+index 5c53f79..9978126 100644
+--- a/compiler/own/check.blood
++++ b/compiler/own/check.blood
+@@ -48,6 +48,9 @@ pub enum Why {
+     /// A `.clone()` of a value whose type is one of the body's type parameters under no
+     /// `std.Clone` bound.
+     CloneBound
++    /// An attempt to copy, `.clone()`, or `.to_owned()` a `linear` value, which must be
++    /// consumed exactly once and can never be duplicated.
++    LinearCopy
+     /// An array repeat `[x; n]` of a value whose type does not copy implicitly.
+     RepeatCopy
+     /// A write or `move` handover through a value whose body-own type parameter `param` carries a
+@@ -385,6 +388,8 @@ priv fn check_call_or_intrinsic_op(ctx: CheckBodyCtx, cur: StateCursor, id: bloo
+                 if !own.copyable {
+                     if !own.holds_ref && ctx.g.type_node(ety) is .Some(blood.TyNode.Param { .. }) {
+                         out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.CloneBound })
++                    } else if own.linear {
++                        out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.LinearCopy })
+                     } else {
+                         let path: Option<OwnPathId> = if args.len() > 1 { flow_arg_path(ctx.g, ctx.domains, args[1]) } else { Option.None }
+                         check_note(ctx.g, mut out, id, blood.Code.NotCopyable, path, ctx.domains)
+diff --git a/compiler/own/check/calls.blood b/compiler/own/check/calls.blood
+index fa0cbde..745195a 100644
+--- a/compiler/own/check/calls.blood
++++ b/compiler/own/check/calls.blood
+@@ -1284,6 +1284,8 @@ priv fn check_use(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, site:
+     } else if u.how == blood.cfg.Use.Copy && !own.copyable {
+         if !own.holds_ref && ctx.g.types.nodes[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(u.place)].ty)] is blood.TyNode.Param {
+             out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.CloneBound })
++        } else if own.linear {
++            out.diags.push(CheckDiag { code: blood.Code.NotCopyable, site: ctx.g.op_site(id), why: Why.LinearCopy })
+         } else { check_note(ctx.g, mut out, id, if own.holds_ref { blood.Code.CopyOfHandle } else { blood.Code.NotCopyable }, Option.Some(path), ctx.domains) }
+     }
+     if !is_call {
+diff --git a/compiler/own/diag.blood b/compiler/own/diag.blood
+index fa993c4..7d65d60 100644
+--- a/compiler/own/diag.blood
++++ b/compiler/own/diag.blood
+@@ -302,6 +302,7 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
+         }
+         blood.Code.NotCopyable => match d.why {
+             Why.CloneBound => args.push(blood.DiagArg.Word { text: "duplicating a value of a type parameter (`.clone()`, `.to_owned()`) needs a `std.Clone` bound on it: add one where the parameter is declared, as `<T: Shape + std.Clone>`" })
++            Why.LinearCopy => args.push(blood.DiagArg.Word { text: "a `linear` value must be consumed once and cannot be copied, `.clone()`d, or turned into an owned copy via `.to_owned()`: transfer ownership with `move` instead" })
+             Why.RepeatCopy => args.push(blood.DiagArg.Word { text: "`[x; n]` copies `x` into every element, so its type must copy: give a type parameter a `std.Copy` bound, mark the type `@derive(Copy)`, or write the elements out with `.clone()`" })
+             _ => ()
+         }
+diff --git a/compiler/own/strict_tests.blood b/compiler/own/strict_tests.blood
+index 12d3e90..452b85a 100644
+--- a/compiler/own/strict_tests.blood
++++ b/compiler/own/strict_tests.blood
+@@ -1330,3 +1330,15 @@ test "Strict: owned demand propagates into join arms instead of silently copying
+     assert ok_loop.verdict == "accepted"
+     let _ = gate_run_body(move ok_loop)?
+ }
++
++test "Strict: duplicating a linear view emits LinearCopy guidance instead of CloneBound fallback" {
++    let tok = "linear struct Tok { n: u64 }\n"
++    let p = compile_probe("${STRICT_STD}${tok}fn dup(v: view Tok) -> Tok { v.to_owned() }", ".dup")?
++    assert p.verdict == "not_copyable"
++    let diag = p.diags[0]
++    let rendered = diag.args.len() > 0 && match diag.args[0] {
++        blood.DiagArg.Word { text } => text.contains("linear") && text.contains("move")
++        _ => false
++    }
++    assert rendered
++}
+-- 
+2.98.0
+

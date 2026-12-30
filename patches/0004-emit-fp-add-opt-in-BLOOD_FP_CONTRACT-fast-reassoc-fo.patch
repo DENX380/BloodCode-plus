@@ -1,0 +1,317 @@
+From a6339502a0fb1e420392dd46f2629915f6fec4db Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 01:57:56 +0300
+Subject: [PATCH] emit(fp): add opt-in BLOOD_FP_CONTRACT (fast/reassoc) for FMA
+ and SIMD FP reductions
+
+---
+ compiler/drive/env_knobs.blood |  3 +-
+ compiler/emit/cc/flags.blood   | 38 ++++++++++++++++++
+ compiler/emit/cc/ir.blood      | 70 ++++++++++++++++++++++++++++++++++
+ compiler/emit/cc/stage.blood   | 13 +++++--
+ compiler/emit/cc_tests.blood   | 43 +++++++++++++++++++++
+ compiler/emit/libllvm.blood    | 11 ++++--
+ compiler/emit/link_proof.blood |  3 +-
+ 7 files changed, 173 insertions(+), 8 deletions(-)
+
+diff --git a/compiler/drive/env_knobs.blood b/compiler/drive/env_knobs.blood
+index 541adf4..93a6d4e 100644
+--- a/compiler/drive/env_knobs.blood
++++ b/compiler/drive/env_knobs.blood
+@@ -40,7 +40,7 @@ priv struct EnvKnobSpec {
+ /// - `BLOOD_MACOSX_SDK` stays listed only because `AppleSdk.MacOsx.env_override()` names it in
+ ///   `compiler/codegen/target_profile.blood`; `link_apple.blood` returns `None` for `MacOs`, so it
+ ///   is never read and is `.Ignored` instead of busting native verdict caches.
+-priv const ENV_KNOB_SPECS: [EnvKnobSpec; 91] = [
++priv const ENV_KNOB_SPECS: [EnvKnobSpec; 92] = [
+     EnvKnobSpec { name: "BLOOD_AGENT", verdict: .Ignored },
+     EnvKnobSpec { name: "BLOOD_BACKTRACE", verdict: .Native },
+     EnvKnobSpec { name: "BLOOD_BUDGET_AUDIT", verdict: .Ignored },
+@@ -64,6 +64,7 @@ priv const ENV_KNOB_SPECS: [EnvKnobSpec; 91] = [
+     EnvKnobSpec { name: "BLOOD_DEV_TEST_HOST", verdict: .All },
+     EnvKnobSpec { name: "BLOOD_DIRECT_LD", verdict: .Native },
+     EnvKnobSpec { name: "BLOOD_EMIT_RELOCS", verdict: .Native },
++    EnvKnobSpec { name: "BLOOD_FP_CONTRACT", verdict: .Native },
+     EnvKnobSpec { name: "BLOOD_GIT", verdict: .Ignored },
+     EnvKnobSpec { name: "BLOOD_JOBS", verdict: .Ignored },
+     EnvKnobSpec { name: "BLOOD_JOBSERVER", verdict: .Ignored },
+diff --git a/compiler/emit/cc/flags.blood b/compiler/emit/cc/flags.blood
+index cacf977..bfa33bb 100644
+--- a/compiler/emit/cc/flags.blood
++++ b/compiler/emit/cc/flags.blood
+@@ -213,6 +213,38 @@ priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str
+     emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
+ }
+ 
++/// Opt-in floating-point contraction / reassociation mode for Release builds via
++/// `BLOOD_FP_CONTRACT` (`off` default strict IEEE-754; `fast`/`on` enables FMA contraction;
++/// `reassoc` additionally permits floating-point reassociation for SIMD vector reductions).
++@derive(Copy, std.Eq, std.Show)
++pub enum FpContractMode {
++    Off
++    Fast
++    Reassoc
++}
++
++/// Parses `BLOOD_FP_CONTRACT` from the environment (`off` by default).
++pub fn fp_contract_mode_from_env() -> FpContractMode {
++    let raw = std.text.trim(provide { std.os.Libc } { blood.drive_core.env_text("BLOOD_FP_CONTRACT") })
++    if std.text.eq_ignore_ascii_case(raw, "reassoc") { return .Reassoc }
++    if std.text.eq_ignore_ascii_case(raw, "fast") || std.text.eq_ignore_ascii_case(raw, "on") { return .Fast }
++    .Off
++}
++
++/// Recovers [[FpContractMode]] purely from `CcIdentity.flags` so object compilation and cache keys
++/// never depend on ambient environment reads inside worker threads.
++pub fn fp_contract_mode_from_flags(flags: [str]) -> FpContractMode {
++    let has_fast = false
++    let has_reassoc = false
++    for f in flags {
++        if f == "-ffp-contract=fast" { has_fast = true }
++        else if f == "-fassociative-math" { has_reassoc = true }
++    }
++    if has_fast && has_reassoc { return .Reassoc }
++    if has_fast { return .Fast }
++    .Off
++}
++
+ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+     let wasm = match cc_parsed_target(target) {
+         Option.Some { value: pt } => pt.is_wasm()
+@@ -222,6 +254,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
+         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
+         Option.None => false
+     }
++    let fp_mode: FpContractMode = if purpose is .Release { fp_contract_mode_from_env() } else { .Off }
+     let out: Vec<str> = match purpose {
+         .Test | .Dev => {
+             let v: Vec<str> = ["-O0", "-gline-tables-only"]
+@@ -244,6 +277,11 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
+         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
+         // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
+         if (wasm || apple) && f == "-faddrsig" { continue }
++        if f == "-ffp-contract=off" && !(fp_mode is .Off) {
++            out.push("-ffp-contract=fast")
++            if fp_mode is .Reassoc { out.push("-fassociative-math") }
++            continue
++        }
+         out.push(f.clone())
+     }
+     out
+diff --git a/compiler/emit/cc/ir.blood b/compiler/emit/cc/ir.blood
+index cc167fb..f8f1896 100644
+--- a/compiler/emit/cc/ir.blood
++++ b/compiler/emit/cc/ir.blood
+@@ -541,6 +541,76 @@ pub fn emit_ir_with_size_attr(ir: str, level: i32) -> str {
+     std.text.Builder.finish(move out)
+ }
+ 
++/// Whether `ir[pos..eol]` begins with a bare LLVM floating-point operand type (not already
++/// carrying fast-math flags like `contract`, `reassoc`, or `fast`).
++priv fn emit_ir_starts_with_fp_ty(ir: str, pos: u64, eol: u64) -> bool {
++    if pos >= eol { return false }
++    if ir.byte(pos) == '<' { return true }
++    let rem = ir[pos..eol]
++    rem.starts_with("double ")
++        || rem.starts_with("float ")
++        || rem.starts_with("half ")
++        || rem.starts_with("bfloat ")
++        || rem.starts_with("fp128 ")
++}
++
++/// Byte index immediately after `" = fadd "` / `" = fsub "` / `" = fmul "` on an indented SSA
++/// instruction line `line_start..eol`, or `eol` when the line is not an unflagged FP binop.
++priv fn emit_ir_fp_op_insert_at(ir: str, line_start: u64, eol: u64) -> u64 {
++    if eol < line_start + 14u64 { return eol }
++    if ir.byte(line_start) != ' ' || ir.byte(line_start + 1u64) != ' ' || ir.byte(line_start + 2u64) != '%' {
++        return eol
++    }
++    let eq = std.text.find_byte_in(ir, line_start + 3u64, eol, '=')
++    if eq + 7u64 >= eol { return eol }
++    if ir.byte(eq - 1u64) != ' ' || ir.byte(eq + 1u64) != ' ' || ir.byte(eq + 2u64) != 'f' || ir.byte(eq + 6u64) != ' ' {
++        return eol
++    }
++    let b3 = ir.byte(eq + 3u64)
++    let b4 = ir.byte(eq + 4u64)
++    let b5 = ir.byte(eq + 5u64)
++    let is_fp = (b3 == 'a' && b4 == 'd' && b5 == 'd')
++        || (b3 == 's' && b4 == 'u' && b5 == 'b')
++        || (b3 == 'm' && b4 == 'u' && b5 == 'l')
++    if !is_fp { return eol }
++    let ty_pos = eq + 7u64
++    if emit_ir_starts_with_fp_ty(ir, ty_pos, eol) { ty_pos } else { eol }
++}
++
++/// Opt-in IR fast-math flag pass for `BLOOD_FP_CONTRACT`: leaves `.Off` untouched, stamps
++/// `contract` on unflagged `fadd`/`fsub`/`fmul` under `.Fast` (enabling hardware FMA while
++/// preserving IEEE-754 NaN/Inf/signed-zero), and `reassoc contract` under `.Reassoc` (enabling
++/// SIMD vector FP reductions). Pure, single-pass, and idempotent.
++pub fn emit_ir_with_fp_contract(ir: str, mode: FpContractMode) -> str {
++    let flag_txt: str = match mode {
++        .Off => return ir.clone()
++        .Fast => "contract "
++        .Reassoc => "reassoc contract "
++    }
++    let out: std.text.Builder = std.text.Builder.new()
++    let changed: bool = false
++    let copied: u64 = 0u64
++    let at: u64 = 0u64
++    while at < ir.len {
++        let eol = emit_ir_line_end(ir, at)
++        let ins = emit_ir_fp_op_insert_at(ir, at, eol)
++        if ins < eol {
++            if !changed {
++                out.reserve(ir.len + 256u64)
++                changed = true
++            }
++            out.push_str_range(ir, copied, ins - copied)
++            out.push_str(flag_txt)
++            copied = ins
++        }
++        if eol >= ir.len { break }
++        at = eol + 1u64
++    }
++    if !changed { return ir.clone() }
++    out.push_str_range(ir, copied, ir.len - copied)
++    std.text.Builder.finish(move out)
++}
++
+ /// `BLOOD_VERIFY` in `1`/`full`/`dirty`: keep LLVM's module verifier on a Release libLLVM compile.
+ priv fn verify_knob_on() -> bool {
+     !(provide { std.os.Libc } { blood.drive_core.VerifyMode.from_env() } is blood.drive_core.VerifyMode.Remember)
+diff --git a/compiler/emit/cc/stage.blood b/compiler/emit/cc/stage.blood
+index ecfbcd3..e4b997a 100644
+--- a/compiler/emit/cc/stage.blood
++++ b/compiler/emit/cc/stage.blood
+@@ -197,9 +197,15 @@ priv fn emit_stage_jobs(
+                 dir_ready = true
+             }
+             let path = "$stage_dir/${u.bytes_hex}.ll"
++            let fp_mode = fp_contract_mode_from_flags(cfg.cc.flags.view_of())
+             try {
+-                if libllvm_level_is_size(stage_level) {
+-                    let patched = emit_ir_with_size_attr(u.ir, stage_level)
++                if libllvm_level_is_size(stage_level) || !(fp_mode is .Off) {
++                    let ir_sized = if libllvm_level_is_size(stage_level) {
++                        emit_ir_with_size_attr(u.ir, stage_level)
++                    } else {
++                        u.ir.clone()
++                    }
++                    let patched = emit_ir_with_fp_contract(ir_sized, fp_mode)
+                     emit_write_exclusive(path, patched)?
+                 } else {
+                     emit_write_exclusive(path, u.ir)?
+@@ -431,7 +437,8 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions
+     // Leaving verify false also lets `libllvm_should_discard_value_names` drop non-global names
+     // during object emission.
+     let verify = if cc.backend is CcBackend.LibLlvm { verify_knob_on() } else { true }
+-    ObjOptions { triple, cpu, features, elf, level, verify }
++    let fp_contract = fp_contract_mode_from_flags(flags_view)
++    ObjOptions { triple, cpu, features, elf, level, verify, fp_contract }
+ }
+ 
+ /// `cc_start_ns` and `cc_ns` bound one object batch on the profiler's clock.
+diff --git a/compiler/emit/cc_tests.blood b/compiler/emit/cc_tests.blood
+index f54013b..136c09a 100644
+--- a/compiler/emit/cc_tests.blood
++++ b/compiler/emit/cc_tests.blood
+@@ -9414,3 +9414,46 @@ test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-Clang driver b
+         assert ok_pgo.flags.contains("-fprofile-generate")
+     }
+ }
++
++test "emit_ir_with_fp_contract stamps FMA and reassoc flags safely and isolates obj keys" {
++    let ir = "@msg = private unnamed_addr constant [14 x i8] c\"x = fadd float\"\n"
++    ir.push("define double @kernel(double %a, double %b, double %c) #0 {\n")
++    ir.push("  ; %c = fadd double %a, %b\n")
++    ir.push("  %m = fmul double %a, %b\n")
++    ir.push("  %s = fadd double %m, %c\n")
++    ir.push("  %d = fsub float %x, %y\n")
++    ir.push("  %v = fmul <4 x float> %va, %vb\n")
++    ir.push("  %already = fadd fast double %a, %b\n")
++    ir.push("  ret double %s\n}\n")
++
++    assert emit_ir_with_fp_contract(ir, .Off) == ir
++
++    let fast_ir = emit_ir_with_fp_contract(ir, .Fast)
++    assert fast_ir.contains("c\"x = fadd float\"")
++    assert fast_ir.contains("  ; %c = fadd double %a, %b\n")
++    assert fast_ir.contains("  %m = fmul contract double %a, %b\n")
++    assert fast_ir.contains("  %s = fadd contract double %m, %c\n")
++    assert fast_ir.contains("  %d = fsub contract float %x, %y\n")
++    assert fast_ir.contains("  %v = fmul contract <4 x float> %va, %vb\n")
++    assert fast_ir.contains("  %already = fadd fast double %a, %b\n")
++    assert emit_ir_with_fp_contract(fast_ir, .Fast) == fast_ir
++
++    let reassoc_ir = emit_ir_with_fp_contract(ir, .Reassoc)
++    assert reassoc_ir.contains("  %m = fmul reassoc contract double %a, %b\n")
++    assert reassoc_ir.contains("  %s = fadd reassoc contract double %m, %c\n")
++    assert emit_ir_with_fp_contract(reassoc_ir, .Reassoc) == reassoc_ir
++
++    assert fp_contract_mode_from_flags(["-O3", "-ffp-contract=off"]) is .Off
++    assert fp_contract_mode_from_flags(["-O3", "-ffp-contract=fast"]) is .Fast
++    assert fp_contract_mode_from_flags(["-O3", "-ffp-contract=fast", "-fassociative-math"]) is .Reassoc
++
++    let cc_off = CcIdentity { version: "v", target: "x86_64-pc-linux-gnu", flags: ["-O3", "-ffp-contract=off"] }
++    let cc_fast = CcIdentity { version: "v", target: "x86_64-pc-linux-gnu", flags: ["-O3", "-ffp-contract=fast"] }
++    let cc_re = CcIdentity { version: "v", target: "x86_64-pc-linux-gnu", flags: ["-O3", "-ffp-contract=fast", "-fassociative-math"] }
++    let k_off = blood.Hash.of_def(emit_obj_key(cc_off, "u"))
++    let k_fast = blood.Hash.of_def(emit_obj_key(cc_fast, "u"))
++    let k_re = blood.Hash.of_def(emit_obj_key(cc_re, "u"))
++    assert !k_off.eq(k_fast)
++    assert !k_fast.eq(k_re)
++    assert !k_off.eq(k_re)
++}
+diff --git a/compiler/emit/libllvm.blood b/compiler/emit/libllvm.blood
+index d668f08..48563b6 100644
+--- a/compiler/emit/libllvm.blood
++++ b/compiler/emit/libllvm.blood
+@@ -173,7 +173,7 @@ pub struct Llvm {
+ /// own section on ELF targets as `-ffunction-sections -fdata-sections` (never applied on Windows
+ /// COFF, Mach-O, or WebAssembly), `verify` runs LLVM's verifier first, and `asm` emits assembly
+ /// text in place of the object.
+-pub struct ObjOptions { triple: str, cpu: str = "generic", features: str = "", elf: bool, level: i32 = 0, verify: bool = true, asm: bool = false }
++pub struct ObjOptions { triple: str, cpu: str = "generic", features: str = "", elf: bool, level: i32 = 0, verify: bool = true, asm: bool = false, fp_contract: FpContractMode = FpContractMode.Off }
+ 
+ /// Result of compiling one module to in-memory object bytes in `libllvm_compile_units_to_bytes`.
+ priv enum LlvmEmitResult {
+@@ -940,8 +940,13 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm:
+         let m: u64 = 0u64
+         let outcome: LlvmEmitResult = try {
+             let t0: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
+-            m = if libllvm_level_is_size(o.level) {
+-                let patched = emit_ir_with_size_attr(ir, o.level)
++            m = if libllvm_level_is_size(o.level) || !(o.fp_contract is .Off) {
++                let ir_sized = if libllvm_level_is_size(o.level) {
++                    emit_ir_with_size_attr(ir, o.level)
++                } else {
++                    ir.clone()
++                }
++                let patched = emit_ir_with_fp_contract(ir_sized, o.fp_contract)
+                 l.parse_ir(ctx, patched, name)?
+             } else {
+                 l.parse_ir(ctx, ir, name)?
+diff --git a/compiler/emit/link_proof.blood b/compiler/emit/link_proof.blood
+index 78d8645..aa5d844 100644
+--- a/compiler/emit/link_proof.blood
++++ b/compiler/emit/link_proof.blood
+@@ -148,7 +148,7 @@ priv const WINDOWS_IMPLICIT_CRT_STEMS: [str; 20] = [
+     "ntdll",
+ ]
+ 
+-priv const NATIVE_LINK_KNOBS: [str; 17] = [
++priv const NATIVE_LINK_KNOBS: [str; 18] = [
+     "BLOOD_CC",
+     "BLOOD_KEEP_SYMS",
+     "BLOOD_LTO",
+@@ -162,6 +162,7 @@ priv const NATIVE_LINK_KNOBS: [str; 17] = [
+     "BLOOD_NO_RELR",
+     "BLOOD_CODESIGN",
+     "BLOOD_EMIT_RELOCS",
++    "BLOOD_FP_CONTRACT",
+     "BLOOD_PGO_GENERATE",
+     "BLOOD_PGO_USE",
+     "BLOOD_CPU",
+-- 
+2.98.0
+

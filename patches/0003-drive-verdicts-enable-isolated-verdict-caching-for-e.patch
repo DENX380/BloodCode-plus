@@ -1,0 +1,66 @@
+From 3773183aec419c4ec870aa8c47410e2db989ae03 Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 01:17:06 +0300
+Subject: [PATCH 3/3] drive(verdicts): enable isolated verdict caching for
+ --engine vm
+
+---
+ compiler/drive/test_run/verdicts.blood       |  3 ++-
+ compiler/drive/test_run/verdicts_tests.blood | 13 ++++++++++++-
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/compiler/drive/test_run/verdicts.blood b/compiler/drive/test_run/verdicts.blood
+index 22cf7c0..63234df 100644
+--- a/compiler/drive/test_run/verdicts.blood
++++ b/compiler/drive/test_run/verdicts.blood
+@@ -388,7 +388,7 @@ fn k2_verdicts_fingerprint_native(mut verdicts: K2Verdicts, disk_system: bool, m
+ /// A request whose answer is a plain default verdict: Auto engine, default case span, no
+ /// listing, trace, captured output, --trials or --shrink-probes.
+ fn k2_verdict_request(req: TestRequest) -> bool {
+-    req.cases is .Default && req.engine is .Auto && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !req.list && !req.failed &&
++    req.cases is .Default && (req.engine is .Auto || req.engine is .Vm) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !req.list && !req.failed &&
+         req.exact_targets.len() == 0u64 && !req.trace && !req.show_output && !req.update && req.trials is .None && req.shrink_probes is .None
+ }
+ 
+@@ -729,6 +729,7 @@ fn k2_verdict_pack_common(mut out: Vec<u8>, identity: blood.emit.BinaryIdentity,
+     bind.Pack.pack(library, mut out.items)
+     let bits: Vec<bool> = [direct, p.prefer_vm, p.sanitized, p.trusted_tape, p.strict, p.jit, p.effective_release()]
+     for b in bits { out.push(if b { 1u8 } else { 0u8 }) }
++    out.push(k2_engine_code(p.engine))
+     out.push(p.effective_guard().code())
+     bind.Pack.pack(p.shrink_probes, mut out.items)
+ }
+diff --git a/compiler/drive/test_run/verdicts_tests.blood b/compiler/drive/test_run/verdicts_tests.blood
+index 0702a69..4e9a25c 100644
+--- a/compiler/drive/test_run/verdicts_tests.blood
++++ b/compiler/drive/test_run/verdicts_tests.blood
+@@ -3314,7 +3314,6 @@ test "K2 verdicts: RevokeOnly gates non-default writable runs, skips probes, and
+             TestRequest { cases: .Replay { witness: replay } },
+             TestRequest { failed: true },
+             TestRequest { exact_targets: [K2ExactTarget { name: "app.prop", id: "5:11" }] },
+-            TestRequest { engine: .Vm },
+             TestRequest { engine: .Native },
+             TestRequest { trace: true },
+             TestRequest { show_output: true },
+@@ -3327,6 +3326,18 @@ test "K2 verdicts: RevokeOnly gates non-default writable runs, skips probes, and
+             }
+             assert k2_verdicts_for(kv_inv(dir, rq, true), rq, id, lib_hash, target, policy, false) is .Off
+         }
++        // Explicit `--engine vm` uses verdict caching (distinct from `.Auto` via `k2_engine_code(p.engine)`).
++        let req_vm = TestRequest { engine: .Vm }
++        let vm_policy = blood.runner.TestPolicy { engine: .Vm, ..policy.clone() }
++        assert match k2_verdicts_for(kv_inv(dir, req_vm, false), req_vm, id, lib_hash, target, vm_policy, false) {
++            .On(s) => s.access == VerdictAccess.ReadWrite
++            .Off => false
++        }
++        assert match k2_verdicts_for(kv_inv(dir, req_vm, true), req_vm, id, lib_hash, target, vm_policy, false) {
++            .On(s) => s.access == VerdictAccess.ReadOnly
++            .Off => false
++        }
++        assert k2_verdict_pure_context(id, lib_hash, policy, false) != k2_verdict_pure_context(id, lib_hash, vm_policy, false)
+         let off_reqs: Vec<TestRequest> = [
+             TestRequest { list: true },
+             TestRequest { release: true },
+-- 
+2.98.0
+
