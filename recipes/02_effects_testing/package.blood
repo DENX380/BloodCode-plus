@@ -1,0 +1,5 @@
+Package {
+    name: "r02_effects_testing"
+    version: "0.1.0"
+    entry: "r02_effects_testing.main"
+}

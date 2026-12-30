@@ -1,0 +1,54 @@
+namespace r06_concurrency_tasks
+
+@overflow(wrap)
+priv fn mix_work(x: u64) -> u64 {
+    let h: u64 = x ^ 0x9e3779b97f4a7c15
+    let i: u64 = 0
+    while i < 64 {
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+        h = h ^ (h >> 27) ^ i
+        i += 1
+    }
+    h
+}
+
+pub fn parallel_squares_sum(items: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let mapped = std.tasks.par_map(items) { x => mix_work(x) }
+    let acc: u64 = 0
+    for v in mapped {
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
+
+pub fn scoped_fork_pair(a: u64, b: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let t1 = fork { mix_work(a) }
+        let t2 = fork { mix_work(b) }
+        let r1 = std.tasks.Task.join_ok(move t1)
+        let r2 = std.tasks.Task.join_ok(move t2)
+        r1.wrapping_add(r2)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let nums: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let s1 = parallel_squares_sum(nums)
+        let s2 = scoped_fork_pair(10, 20)
+        std.sys.Stdio.write_out("par=$s1 pair=$s2\n")?
+    }
+}
+
+test "par_map and scoped fork match sequential computation" {
+    provide { std.tasks.PoolTasks } {
+        let nums: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let par = parallel_squares_sum(nums)
+        let seq: u64 = 0
+        for x in nums {
+            seq = seq.wrapping_add(mix_work(x))
+        }
+        assert par == seq
+        assert scoped_fork_pair(10, 20) == mix_work(10).wrapping_add(mix_work(20))
+    }
+}

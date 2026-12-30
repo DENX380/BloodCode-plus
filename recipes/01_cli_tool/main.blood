@@ -1,0 +1,59 @@
+namespace r01_cli_tool
+
+@derive(Copy, std.Eq, std.Json, std.Show)
+pub struct TextStats {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+}
+
+pub fn analyze_bytes(data: [u8]) -> TextStats {
+    let lines: u64 = 0
+    let words: u64 = 0
+    let in_word = false
+    for b in data {
+        if b == '\n' {
+            lines += 1
+        }
+        let ws = b == ' ' || b == '\n' || b == '\t' || b == '\r'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            words += 1
+            in_word = true
+        }
+    }
+    TextStats { lines: lines, words: words, bytes: data.len() }
+}
+
+pub fn run_cli(path: Option<str>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = if path is .Some(p) {
+        std.sys.Fs.read(p)?
+    } else {
+        std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+    }
+    std.json.encode(analyze_bytes(data))
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let path = args.get_cloned(0)
+    let json = run_cli(path)?
+    std.sys.Stdio.write_out("$json\n")?
+}
+
+test "cli reads file via MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/doc.txt", "hello blood\nworld\n")?
+        let out = run_cli(.Some("/doc.txt"))?
+        assert out == "{\"lines\":2,\"words\":3,\"bytes\":18}"
+    }
+}
+
+test "cli reads stdin via Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("one two\n")
+        let out = run_cli(.None)?
+        assert out == "{\"lines\":1,\"words\":2,\"bytes\":8}"
+    }
+}

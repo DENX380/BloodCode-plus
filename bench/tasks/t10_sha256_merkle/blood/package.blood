@@ -1,0 +1,5 @@
+Package {
+    name: "t10_sha256_merkle"
+    version: "0.1.0"
+    entry: "t10_sha256_merkle.main"
+}

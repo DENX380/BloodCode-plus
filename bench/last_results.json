@@ -1,0 +1,399 @@
+{
+  "toolchain": "blood 0.0.28 (#f7299d53, store vintage #b6a0044a)",
+  "summary": {
+    "blood": {
+      "passed": 10,
+      "total": 10,
+      "stress_ms": 196.49999999999997,
+      "build_ms": 9114.838480993058,
+      "bin_kb": 1570.2734375,
+      "loc": 1036
+    },
+    "rust": {
+      "passed": 10,
+      "total": 10,
+      "stress_ms": 206.20000000000002,
+      "build_ms": 3099.0213719924213,
+      "bin_kb": 4628.5703125,
+      "loc": 758
+    },
+    "go": {
+      "passed": 10,
+      "total": 10,
+      "stress_ms": 190.4,
+      "build_ms": 433.3260590065038,
+      "bin_kb": 28036.7041015625,
+      "loc": 889
+    },
+    "python": {
+      "passed": 10,
+      "total": 10,
+      "stress_ms": 5881.5,
+      "build_ms": 0.0,
+      "bin_kb": 0.0,
+      "loc": 443
+    }
+  },
+  "detailed": [
+    {
+      "task": "t01_csv_rollup",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 1283.0,
+      "stress_ms": 7.0,
+      "bin_kb": 181.4,
+      "loc": 122
+    },
+    {
+      "task": "t01_csv_rollup",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 390.1,
+      "stress_ms": 10.5,
+      "bin_kb": 482.1,
+      "loc": 75
+    },
+    {
+      "task": "t01_csv_rollup",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 44.5,
+      "stress_ms": 11.3,
+      "bin_kb": 3961.8,
+      "loc": 91
+    },
+    {
+      "task": "t01_csv_rollup",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 165.4,
+      "bin_kb": 0.0,
+      "loc": 32
+    },
+    {
+      "task": "t02_kv_wal",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 2334.4,
+      "stress_ms": 9.7,
+      "bin_kb": 219.7,
+      "loc": 113
+    },
+    {
+      "task": "t02_kv_wal",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 352.8,
+      "stress_ms": 20.4,
+      "bin_kb": 488.2,
+      "loc": 78
+    },
+    {
+      "task": "t02_kv_wal",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 46.9,
+      "stress_ms": 18.2,
+      "bin_kb": 3949.3,
+      "loc": 92
+    },
+    {
+      "task": "t02_kv_wal",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 147.4,
+      "bin_kb": 0.0,
+      "loc": 50
+    },
+    {
+      "task": "t03_expr_eval",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 935.4,
+      "stress_ms": 30.3,
+      "bin_kb": 144.2,
+      "loc": 156
+    },
+    {
+      "task": "t03_expr_eval",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 342.7,
+      "stress_ms": 38.4,
+      "bin_kb": 465.6,
+      "loc": 133
+    },
+    {
+      "task": "t03_expr_eval",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 40.8,
+      "stress_ms": 27.8,
+      "bin_kb": 2099.8,
+      "loc": 165
+    },
+    {
+      "task": "t03_expr_eval",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 728.4,
+      "bin_kb": 0.0,
+      "loc": 115
+    },
+    {
+      "task": "t04_rle_codec",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 470.0,
+      "stress_ms": 23.2,
+      "bin_kb": 126.2,
+      "loc": 59
+    },
+    {
+      "task": "t04_rle_codec",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 199.2,
+      "stress_ms": 32.7,
+      "bin_kb": 445.1,
+      "loc": 42
+    },
+    {
+      "task": "t04_rle_codec",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 38.5,
+      "stress_ms": 32.1,
+      "bin_kb": 2075.9,
+      "loc": 41
+    },
+    {
+      "task": "t04_rle_codec",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 871.1,
+      "bin_kb": 0.0,
+      "loc": 29
+    },
+    {
+      "task": "t05_log_anomaly",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 1258.0,
+      "stress_ms": 19.4,
+      "bin_kb": 195.4,
+      "loc": 116
+    },
+    {
+      "task": "t05_log_anomaly",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 430.8,
+      "stress_ms": 27.1,
+      "bin_kb": 488.0,
+      "loc": 80
+    },
+    {
+      "task": "t05_log_anomaly",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 48.7,
+      "stress_ms": 12.3,
+      "bin_kb": 3985.0,
+      "loc": 85
+    },
+    {
+      "task": "t05_log_anomaly",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 150.2,
+      "bin_kb": 0.0,
+      "loc": 32
+    },
+    {
+      "task": "t06_nbody_fp",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 380.0,
+      "stress_ms": 50.6,
+      "bin_kb": 133.9,
+      "loc": 127
+    },
+    {
+      "task": "t06_nbody_fp",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 192.0,
+      "stress_ms": 24.0,
+      "bin_kb": 444.4,
+      "loc": 90
+    },
+    {
+      "task": "t06_nbody_fp",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 41.4,
+      "stress_ms": 44.4,
+      "bin_kb": 2381.3,
+      "loc": 99
+    },
+    {
+      "task": "t06_nbody_fp",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 3204.5,
+      "bin_kb": 0.0,
+      "loc": 75
+    },
+    {
+      "task": "t07_cosine_topk",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 336.7,
+      "stress_ms": 3.5,
+      "bin_kb": 133.9,
+      "loc": 85
+    },
+    {
+      "task": "t07_cosine_topk",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 313.3,
+      "stress_ms": 3.9,
+      "bin_kb": 451.6,
+      "loc": 40
+    },
+    {
+      "task": "t07_cosine_topk",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 40.2,
+      "stress_ms": 4.3,
+      "bin_kb": 2378.5,
+      "loc": 66
+    },
+    {
+      "task": "t07_cosine_topk",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 339.9,
+      "bin_kb": 0.0,
+      "loc": 29
+    },
+    {
+      "task": "t08_sse_metrics",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 683.1,
+      "stress_ms": 14.9,
+      "bin_kb": 139.3,
+      "loc": 103
+    },
+    {
+      "task": "t08_sse_metrics",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 267.5,
+      "stress_ms": 14.0,
+      "bin_kb": 459.1,
+      "loc": 50
+    },
+    {
+      "task": "t08_sse_metrics",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 41.8,
+      "stress_ms": 14.5,
+      "bin_kb": 2405.9,
+      "loc": 92
+    },
+    {
+      "task": "t08_sse_metrics",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 102.6,
+      "bin_kb": 0.0,
+      "loc": 41
+    },
+    {
+      "task": "t09_html_links",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 522.7,
+      "stress_ms": 32.3,
+      "bin_kb": 136.8,
+      "loc": 101
+    },
+    {
+      "task": "t09_html_links",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 333.0,
+      "stress_ms": 16.3,
+      "bin_kb": 451.2,
+      "loc": 85
+    },
+    {
+      "task": "t09_html_links",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 43.6,
+      "stress_ms": 17.9,
+      "bin_kb": 2113.3,
+      "loc": 115
+    },
+    {
+      "task": "t09_html_links",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 131.8,
+      "bin_kb": 0.0,
+      "loc": 19
+    },
+    {
+      "task": "t10_sha256_merkle",
+      "lang": "blood",
+      "ok": true,
+      "build_ms": 911.6,
+      "stress_ms": 5.6,
+      "bin_kb": 159.4,
+      "loc": 54
+    },
+    {
+      "task": "t10_sha256_merkle",
+      "lang": "rust",
+      "ok": true,
+      "build_ms": 277.8,
+      "stress_ms": 18.9,
+      "bin_kb": 453.3,
+      "loc": 85
+    },
+    {
+      "task": "t10_sha256_merkle",
+      "lang": "go",
+      "ok": true,
+      "build_ms": 46.9,
+      "stress_ms": 7.6,
+      "bin_kb": 2686.1,
+      "loc": 43
+    },
+    {
+      "task": "t10_sha256_merkle",
+      "lang": "python",
+      "ok": true,
+      "build_ms": 0.0,
+      "stress_ms": 40.2,
+      "bin_kb": 0.0,
+      "loc": 21
+    }
+  ]
+}

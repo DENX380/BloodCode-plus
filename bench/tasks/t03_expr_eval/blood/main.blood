@@ -1,0 +1,156 @@
+namespace t03_expr_eval
+
+@derive(Copy)
+pub struct EvalErr {}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn skip_ws(s: [u8], mut pos: u64) {
+    while pos < s.len() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') {
+        pos += 1
+    }
+}
+
+priv fn parse_expr(s: [u8], mut pos: u64, env: Map<str, i64>) -> i64 fails { EvalErr } {
+    let acc = parse_term(s, mut pos, env)?
+    while true {
+        skip_ws(s, mut pos)
+        if pos < s.len() && s[pos] == '+' {
+            pos += 1
+            let rhs = parse_term(s, mut pos, env)?
+            acc += rhs
+        } else if pos < s.len() && s[pos] == '-' {
+            pos += 1
+            let rhs = parse_term(s, mut pos, env)?
+            acc -= rhs
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn parse_term(s: [u8], mut pos: u64, env: Map<str, i64>) -> i64 fails { EvalErr } {
+    let acc = parse_unary(s, mut pos, env)?
+    while true {
+        skip_ws(s, mut pos)
+        if pos < s.len() && s[pos] == '*' {
+            pos += 1
+            let rhs = parse_unary(s, mut pos, env)?
+            acc *= rhs
+        } else if pos < s.len() && s[pos] == '/' {
+            pos += 1
+            let rhs = parse_unary(s, mut pos, env)?
+            if rhs == 0 { fail EvalErr {} }
+            acc = acc / rhs
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn parse_unary(s: [u8], mut pos: u64, env: Map<str, i64>) -> i64 fails { EvalErr } {
+    skip_ws(s, mut pos)
+    if pos < s.len() && s[pos] == '-' {
+        pos += 1
+        return -parse_unary(s, mut pos, env)?
+    }
+    parse_primary(s, mut pos, env)?
+}
+
+priv fn parse_primary(s: [u8], mut pos: u64, env: Map<str, i64>) -> i64 fails { EvalErr } {
+    skip_ws(s, mut pos)
+    if pos >= s.len() { fail EvalErr {} }
+    let b = s[pos]
+    if b == '(' {
+        pos += 1
+        let val = parse_expr(s, mut pos, env)?
+        skip_ws(s, mut pos)
+        if pos >= s.len() || s[pos] != ')' { fail EvalErr {} }
+        pos += 1
+        return val
+    }
+    if b >= '0' && b <= '9' {
+        let v: i64 = 0
+        while pos < s.len() && s[pos] >= '0' && s[pos] <= '9' {
+            v = v * 10 + (s[pos] - '0').to_i64()
+            pos += 1
+        }
+        return v
+    }
+    if is_alpha(b) {
+        let start = pos
+        while pos < s.len() && is_alnum(s[pos]) {
+            pos += 1
+        }
+        let name = try { std.text.from_utf8_slice(s[start..pos])? } catch { std.Malformed { .. } => fail EvalErr {} }
+        if env.get_cloned_str(name) is .Some(v) {
+            return v
+        }
+        fail EvalErr {}
+    }
+    fail EvalErr {}
+}
+
+priv fn eval_line(line: [u8]) -> i64 fails { EvalErr } {
+    let env: Map<str, i64> = Map.new()
+    let pos: u64 = 0
+    while true {
+        skip_ws(line, mut pos)
+        if pos + 3 < line.len() && line[pos] == 'l' && line[pos + 1] == 'e' && line[pos + 2] == 't' && !is_alnum(line[pos + 3]) {
+            pos += 3
+            skip_ws(line, mut pos)
+            if pos >= line.len() || !is_alpha(line[pos]) { fail EvalErr {} }
+            let start = pos
+            while pos < line.len() && is_alnum(line[pos]) { pos += 1 }
+            let var = try { std.text.from_utf8_slice(line[start..pos])? } catch { std.Malformed { .. } => fail EvalErr {} }
+            skip_ws(line, mut pos)
+            if pos >= line.len() || line[pos] != '=' { fail EvalErr {} }
+            pos += 1
+            let val = parse_expr(line, mut pos, env)?
+            skip_ws(line, mut pos)
+            if pos >= line.len() || line[pos] != ';' { fail EvalErr {} }
+            pos += 1
+            env.insert(move var, val)
+        } else {
+            break
+        }
+    }
+    let res = parse_expr(line, mut pos, env)?
+    skip_ws(line, mut pos)
+    if pos != line.len() { fail EvalErr {} }
+    res
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let data = input.view_of()
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let n = data.len()
+        let at: u64 = 0
+        while at < n {
+            let nl = std.bytes.find_byte(data, at, n, '\n')
+            let end = if nl > at && data[nl - 1] == '\r' { nl - 1 } else { nl }
+            if end > at {
+                let v = eval_line(data[at..end])?
+                out.push_i64(v)
+                out.push_byte('\n')
+            }
+            at = nl + 1
+        }
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        EvalErr {} => false,
+    }
+    if ok { 0 } else { 1 }
+}

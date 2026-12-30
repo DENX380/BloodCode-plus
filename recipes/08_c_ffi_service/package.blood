@@ -1,0 +1,11 @@
+Package {
+    name: "r08_c_ffi_service"
+    version: "0.1.0"
+    entry: "r08_c_ffi_service.main"
+    ffi: Ffi {
+        symbols: ["forge_crc32"]
+        common: Link {
+            c_sources: ["native/crc32_fast.c"]
+        }
+    }
+}

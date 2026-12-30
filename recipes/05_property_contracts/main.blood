@@ -1,0 +1,79 @@
+namespace r05_property_contracts
+
+pub fn ceil_pages(rows: u64, per_page: u64) -> u64
+    requires per_page > 0
+    ensures { pages => pages * per_page >= rows }
+{
+    if rows == 0 { 0 } else { (rows - 1) / per_page + 1 }
+}
+
+pub fn rle_encode(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let val = input[i]
+        let run: u64 = 1
+        while i + run < n && input[i + run] == val && run < 255 {
+            run += 1
+        }
+        out.push(run.to_u8())
+        out.push(val)
+        i += run
+    }
+    out
+}
+
+pub fn rle_decode(encoded: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if encoded.len() % 2 != 0 {
+        fail std.Malformed { at: encoded.len() }
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < encoded.len() {
+        let count = encoded[i].to_u64()
+        let val = encoded[i + 1]
+        if count == 0 {
+            fail std.Malformed { at: i }
+        }
+        let k: u64 = 0
+        while k < count {
+            out.push(val)
+            k += 1
+        }
+        i += 2
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let p = ceil_pages(101, 25)
+    let enc = rle_encode(b"aaabbbbcc")
+    let dec = rle_decode(enc)?
+    let n = dec.len()
+    std.sys.Stdio.write_out("pages=$p decoded_len=$n\n")?
+}
+
+test "ceil_pages property holds for random inputs" (seed: u64, mut t: std.Tape) {
+    let rows = t.pick(10_000)
+    let per_page = t.pick(100) + 1
+    let pages = ceil_pages(rows, per_page)
+    assert pages * per_page >= rows
+    if pages > 0 {
+        assert (pages - 1) * per_page < rows
+    }
+}
+
+test "rle roundtrip property holds for random byte sequences" (seed: u64, mut t: std.Tape) {
+    let len = t.pick(64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        // Small alphabet creates frequent runs of varying lengths
+        raw.push((t.pick(4) + 65).to_u8())
+        i += 1
+    }
+    let enc = rle_encode(raw)
+    let dec = rle_decode(enc)?
+    assert dec == raw
+}

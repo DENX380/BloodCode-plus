@@ -1,0 +1,5 @@
+Package {
+    name: "t04_rle_codec"
+    version: "0.1.0"
+    entry: "t04_rle_codec.main"
+}

@@ -1,0 +1,56 @@
+namespace r03_service_json
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct User {
+    id: u64,
+    name: str,
+    role: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RepoError {
+    NotFound { id: u64 },
+}
+
+pub service UserRepo {
+    fn find(id: u64) -> User fails { RepoError }
+}
+
+pub layer UserRepo.Static: UserRepo {
+    fn find(id: u64) -> User fails { RepoError } {
+        match id {
+            1 => User { id: 1, name: "Ada", role: "admin" },
+            2 => User { id: 2, name: "Linus", role: "maintainer" },
+            _ => fail .NotFound { id: id },
+        }
+    }
+}
+
+pub fn render_user_json(id: u64) -> str needs { UserRepo } {
+    let found: Option<User> = try {
+        .Some(UserRepo.find(id)?)
+    } catch {
+        RepoError.NotFound { id: _ } => .None
+    }
+    if found is .Some(u) {
+        std.json.encode(u)
+    } else {
+        "{\"error\":\"not_found\",\"id\":$id}"
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { UserRepo.Static } {
+        let out = render_user_json(1)
+        std.sys.Stdio.write_out("$out\n")?
+    }
+}
+
+test "custom service layer renders found and missing users" {
+    provide { UserRepo.Static } {
+        let ok_json = render_user_json(1)
+        let decoded = std.json.decode<User>(ok_json)?
+        assert decoded == User { id: 1, name: "Ada", role: "admin" }
+        assert render_user_json(99) == "{\"error\":\"not_found\",\"id\":99}"
+    }
+}

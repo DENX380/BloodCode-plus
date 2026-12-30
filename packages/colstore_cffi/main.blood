@@ -1,0 +1,281 @@
+namespace colstore_cffi
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct GroupAgg {
+    group_id: u32,
+    count: i64,
+    sum_cents: i64,
+    min_cents: i64,
+    max_cents: i64,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct QueryPlan {
+    flag_mask: u8,
+    min_val: f64,
+    n_groups: u64,
+    top_k: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QueryResult {
+    matched_rows: u64,
+    top_groups: Vec<GroupAgg>,
+}
+
+priv extern service ColNative {
+    fn groupby_agg(
+        @ptr group_ids: [u32],
+        @ptr values: [f64],
+        @ptr flags: [u8],
+        n_rows: std.ffi.CSize,
+        flag_mask: u8,
+        min_val: f64,
+        n_groups: std.ffi.CSize,
+        @ptr mut out_counts: [i64],
+        @ptr mut out_sums: [f64],
+        @ptr mut out_mins: [f64],
+        @ptr mut out_maxs: [f64],
+    ) -> u64 = "forge_col_groupby_agg"
+
+    fn topk_groups(
+        @ptr counts: [i64],
+        @ptr sums: [f64],
+        n_groups: std.ffi.CSize,
+        k: std.ffi.CSize,
+        @ptr mut out_groups: [u32],
+        @ptr mut out_sums: [f64],
+    ) -> std.ffi.CSize = "forge_col_topk_groups"
+}
+
+/// Safe typed Blood columnar analytics service (DuckDB-style columnar scan + group-by + top-K).
+pub service ColumnEngine {
+    fn run_query(group_ids: [u32], values: [f64], flags: [u8], plan: QueryPlan) -> QueryResult
+}
+
+fn to_cents(x: f64) -> i64 {
+    (x * 100.0).to_i64()
+}
+
+pub layer ColumnEngine.Native: ColumnEngine needs { ColNative } {
+    fn run_query(group_ids: [u32], values: [f64], flags: [u8], plan: QueryPlan) -> QueryResult {
+        let n_rows = group_ids.len()
+        if n_rows == 0 || values.len() < n_rows || flags.len() < n_rows || plan.n_groups == 0 {
+            return QueryResult { matched_rows: 0, top_groups: [] }
+        }
+        let ng = plan.n_groups
+        let counts = Vec.filled<i64>(ng, 0)
+        let sums = Vec.filled<f64>(ng, 0.0)
+        let mins = Vec.filled<f64>(ng, 0.0)
+        let maxs = Vec.filled<f64>(ng, 0.0)
+
+        let matched = ColNative.groupby_agg(
+            group_ids,
+            values,
+            flags,
+            std.ffi.CSize.from_u64(n_rows),
+            plan.flag_mask,
+            plan.min_val,
+            std.ffi.CSize.from_u64(ng),
+            mut counts,
+            mut sums,
+            mut mins,
+            mut maxs,
+        )
+
+        let keep = if plan.top_k < ng { plan.top_k } else { ng }
+        if keep == 0 {
+            return QueryResult { matched_rows: matched, top_groups: [] }
+        }
+        let top_g = Vec.filled<u32>(keep, 0u32)
+        let top_s = Vec.filled<f64>(keep, 0.0)
+        let got = ColNative.topk_groups(
+            counts.view_of(),
+            sums.view_of(),
+            std.ffi.CSize.from_u64(ng),
+            std.ffi.CSize.from_u64(keep),
+            mut top_g,
+            mut top_s,
+        ).to_u64()
+
+        let out: Vec<GroupAgg> = Vec.with_capacity(got)
+        let i: u64 = 0
+        while i < got {
+            let gid = top_g[i]
+            let gi = gid.to_u64()
+            out.push(GroupAgg {
+                group_id: gid,
+                count: counts[gi],
+                sum_cents: to_cents(sums[gi]),
+                min_cents: to_cents(mins[gi]),
+                max_cents: to_cents(maxs[gi]),
+            })
+            i += 1
+        }
+        QueryResult { matched_rows: matched, top_groups: out }
+    }
+}
+
+/// Pure Blood reference implementation (used as differential oracle & zero-FFI fallback).
+pub layer ColumnEngine.Pure: ColumnEngine {
+    fn run_query(group_ids: [u32], values: [f64], flags: [u8], plan: QueryPlan) -> QueryResult {
+        let n_rows = group_ids.len()
+        if n_rows == 0 || values.len() < n_rows || flags.len() < n_rows || plan.n_groups == 0 {
+            return QueryResult { matched_rows: 0, top_groups: [] }
+        }
+        let ng = plan.n_groups
+        let counts = Vec.filled<i64>(ng, 0)
+        let sums = Vec.filled<f64>(ng, 0.0)
+        let mins = Vec.filled<f64>(ng, 1.0e300)
+        let maxs = Vec.filled<f64>(ng, -1.0e300)
+
+        let matched: u64 = 0
+        let i: u64 = 0
+        while i < n_rows {
+            if (flags[i] & plan.flag_mask) == plan.flag_mask {
+                let v = values[i]
+                if v >= plan.min_val {
+                    let g = group_ids[i].to_u64()
+                    if g < ng {
+                        counts[g] = counts[g] + 1
+                        sums[g] = sums[g] + v
+                        if v < mins[g] { mins[g] = v }
+                        if v > maxs[g] { maxs[g] = v }
+                        matched += 1
+                    }
+                }
+            }
+            i += 1
+        }
+
+        let keep = if plan.top_k < ng { plan.top_k } else { ng }
+        let top_g = Vec.filled<u32>(keep, 0u32)
+        let top_s = Vec.filled<f64>(keep, 0.0)
+        let filled: u64 = 0
+        let g: u64 = 0
+        while g < ng {
+            if counts[g] > 0 {
+                let s = sums[g]
+                let pos = filled
+                while pos > 0 {
+                    let ps = top_s[pos - 1]
+                    let pg = top_g[pos - 1].to_u64()
+                    if s > ps || (s == ps && g < pg) {
+                        if pos < keep {
+                            top_s[pos] = ps
+                            top_g[pos] = top_g[pos - 1]
+                        }
+                        pos -= 1
+                    } else {
+                        break
+                    }
+                }
+                if pos < keep {
+                    top_s[pos] = s
+                    top_g[pos] = g.to_u32()
+                    if filled < keep { filled += 1 }
+                }
+            }
+            g += 1
+        }
+
+        let out: Vec<GroupAgg> = Vec.with_capacity(filled)
+        let k: u64 = 0
+        while k < filled {
+            let gid = top_g[k]
+            let gi = gid.to_u64()
+            out.push(GroupAgg {
+                group_id: gid,
+                count: counts[gi],
+                sum_cents: to_cents(sums[gi]),
+                min_cents: to_cents(mins[gi]),
+                max_cents: to_cents(maxs[gi]),
+            })
+            k += 1
+        }
+        QueryResult { matched_rows: matched, top_groups: out }
+    }
+}
+
+/// Deterministic stub for fast unit tests.
+pub layer ColumnEngine.Fake: ColumnEngine {
+    fn run_query(group_ids: [u32], values: [f64], flags: [u8], plan: QueryPlan) -> QueryResult {
+        let _ = (group_ids.len(), values.len(), flags.len(), plan.top_k)
+        QueryResult {
+            matched_rows: 1,
+            top_groups: [GroupAgg { group_id: 0u32, count: 1, sum_cents: 1000, min_cents: 1000, max_cents: 1000 }],
+        }
+    }
+}
+
+fn gen_dataset(n_rows: u64, n_groups: u64, seed: u64) -> (Vec<u32>, Vec<f64>, Vec<u8>) {
+    let gids: Vec<u32> = Vec.with_capacity(n_rows)
+    let vals: Vec<f64> = Vec.with_capacity(n_rows)
+    let flgs: Vec<u8> = Vec.with_capacity(n_rows)
+    let st: u64 = seed
+    let i: u64 = 0
+    while i < n_rows {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let g = ((st >> 32) % n_groups).to_u32()
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let v = ((st >> 40) % 10000).to_f64() * 0.25
+        let f = ((st >> 16) & 0x0Fu64).to_u8()
+        gids.push(g)
+        vals.push(v)
+        flgs.push(f)
+        i += 1
+    }
+    (gids, vals, flgs)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n_rows: u64 = 500000
+    let n_groups: u64 = 64
+    let (gids, vals, flgs) = gen_dataset(n_rows, n_groups, 20261231u64)
+    let plan = QueryPlan { flag_mask: 0x03u8, min_val: 100.0, n_groups: n_groups, top_k: 5 }
+
+    let t0 = std.perf.now_ns()
+    let r_native = provide { ColNative, ColumnEngine.Native } {
+        ColumnEngine.run_query(gids.view_of(), vals.view_of(), flgs.view_of(), plan)
+    }
+    let t1 = std.perf.now_ns()
+    let r_pure = provide { ColumnEngine.Pure } {
+        ColumnEngine.run_query(gids.view_of(), vals.view_of(), flgs.view_of(), plan)
+    }
+    let t2 = std.perf.now_ns()
+
+    let native_us = (t1 - t0) / 1000
+    let pure_us = (t2 - t1) / 1000
+    let same = r_native == r_pure
+    let top_json = std.json.encode(r_native)
+    let ok = try {
+        std.sys.Stdio.write_out("native_us=$native_us pure_us=$pure_us match=$same result=$top_json\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok && same { 0 } else { 1 }
+}
+
+test "differential property: Native C columnar engine matches Pure Blood" {
+    let seed: u64 = 1
+    while seed <= 8 {
+        let (gids, vals, flgs) = gen_dataset(4096, 32, seed * 997u64)
+        let plan = QueryPlan { flag_mask: (seed & 3u64).to_u8(), min_val: 50.0, n_groups: 32, top_k: 6 }
+        let rn = provide { ColNative, ColumnEngine.Native } {
+            ColumnEngine.run_query(gids.view_of(), vals.view_of(), flgs.view_of(), plan)
+        }
+        let rp = provide { ColumnEngine.Pure } {
+            ColumnEngine.run_query(gids.view_of(), vals.view_of(), flgs.view_of(), plan)
+        }
+        assert(rn == rp)
+        seed += 1
+    }
+}
+
+test "fake layer requires zero data setup" {
+    provide { ColumnEngine.Fake } {
+        let res = ColumnEngine.run_query([], [], [], QueryPlan { flag_mask: 0u8, min_val: 0.0, n_groups: 1, top_k: 1 })
+        assert(res.matched_rows == 1)
+    }
+}

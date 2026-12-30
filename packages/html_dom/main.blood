@@ -1,0 +1,489 @@
+namespace html_dom
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Attr {
+    name: str,
+    val: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NodeKind {
+    Document,
+    Element,
+    Text,
+}
+
+pub struct Node {
+    id: u64,
+    kind: NodeKind,
+    parent: Option<u64>,
+    tag: str,
+    text: str,
+    attrs: Vec<Attr>,
+    children: Vec<u64>,
+}
+
+pub struct Document {
+    nodes: Vec<Node>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MatchInfo {
+    tag: str,
+    text: str,
+    href: str,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_tag_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Decode common HTML character references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&#NN;`, `&#xHH;`).
+pub fn decode_entities(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '&' {
+            let semi = std.bytes.find_byte(bytes, i + 1, n, ';')
+            if semi < n && semi - i <= 10 {
+                let ent = std.text.from_utf8_slice(bytes[i + 1..semi]) ?? ""
+                let handled = match ent {
+                    "amp" => { out.push_byte('&'); true },
+                    "lt" => { out.push_byte('<'); true },
+                    "gt" => { out.push_byte('>'); true },
+                    "quot" => { out.push_byte('"'); true },
+                    "apos" | "#39" => { out.push_byte('\''); true },
+                    "nbsp" => { out.push_byte(' '); true },
+                    _ => {
+                        if ent.starts_with("#x") || ent.starts_with("#X") {
+                            let code: u64 = 0
+                            let eb: [u8] = ent
+                            let ok_hex = eb.len() > 2
+                            let j: u64 = 2
+                            while j < eb.len() {
+                                let c = eb[j]
+                                if c >= '0' && c <= '9' { code = code * 16 + (c - '0').to_u64() }
+                                else if c >= 'a' && c <= 'f' { code = code * 16 + (c - 'a' + 10).to_u64() }
+                                else if c >= 'A' && c <= 'F' { code = code * 16 + (c - 'A' + 10).to_u64() }
+                                else { ok_hex = false; break }
+                                j += 1
+                            }
+                            if ok_hex && code > 0 && code < 128 {
+                                out.push_byte(code.to_u8())
+                                true
+                            } else { false }
+                        } else if ent.starts_with("#") && ent.len() > 1 {
+                            let eb: [u8] = ent
+                            let code: u64 = 0
+                            let ok_dec = true
+                            let j: u64 = 1
+                            while j < eb.len() {
+                                let c = eb[j]
+                                if c >= '0' && c <= '9' { code = code * 10 + (c - '0').to_u64() }
+                                else { ok_dec = false; break }
+                                j += 1
+                            }
+                            if ok_dec && code > 0 && code < 128 {
+                                out.push_byte(code.to_u8())
+                                true
+                            } else { false }
+                        } else {
+                            false
+                        }
+                    },
+                }
+                if handled {
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn append_node(mut nodes: Vec<Node>, parent_id: u64, kind: NodeKind, move tag: str, move text: str, move attrs: Vec<Attr>) -> u64 {
+    let id = nodes.len()
+    nodes.push(Node {
+        id: id,
+        kind: kind,
+        parent: .Some(parent_id),
+        tag: move tag,
+        text: move text,
+        attrs: move attrs,
+        children: [],
+    })
+    nodes[parent_id].children.push(id)
+    id
+}
+
+/// Parse HTML into an index-arena Document (zero reference cycles, zero GC).
+pub fn parse_html(html: str) -> Document {
+    let nodes: Vec<Node> = [
+        Node { id: 0, kind: .Document, parent: .None, tag: "", text: "", attrs: [], children: [] }
+    ]
+    let stack: Vec<u64> = [0]
+    let bytes: [u8] = html
+    let n = bytes.len()
+    let i: u64 = 0
+
+    while i < n {
+        if bytes[i] == '<' {
+            // Comment <!-- ... -->
+            if i + 3 < n && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
+                let p = i + 4
+                while p + 2 < n {
+                    if bytes[p] == '-' && bytes[p + 1] == '-' && bytes[p + 2] == '>' {
+                        p += 3
+                        break
+                    }
+                    p += 1
+                }
+                i = if p + 2 >= n && !(p >= 3 && bytes[p - 1] == '>') { n } else { p }
+                continue
+            }
+            // Doctype / declaration <! ... >
+            if i + 1 < n && (bytes[i + 1] == '!' || bytes[i + 1] == '?') {
+                let gt = std.bytes.find_byte(bytes, i + 2, n, '>')
+                i = if gt < n { gt + 1 } else { n }
+                continue
+            }
+            // Closing tag </tag>
+            if i + 1 < n && bytes[i + 1] == '/' {
+                let p = i + 2
+                while p < n && is_ws(bytes[p]) { p += 1 }
+                let st = p
+                while p < n && is_tag_char(bytes[p]) { p += 1 }
+                let raw_tag = std.text.from_utf8_slice(bytes[st..p]) ?? ""
+                let tag = std.text.ascii_lower_str(raw_tag)
+                let gt = std.bytes.find_byte(bytes, p, n, '>')
+                i = if gt < n { gt + 1 } else { n }
+                // Pop up to matching open element on stack (never pop Document root at 0)
+                let match_idx: Option<u64> = .None
+                let si = stack.len()
+                while si > 1 {
+                    si -= 1
+                    if nodes[stack[si]].tag == tag {
+                        match_idx = .Some(si)
+                        break
+                    }
+                }
+                if match_idx is .Some(cut) {
+                    stack.truncate(cut)
+                }
+                continue
+            }
+            // Opening tag <tag attr="val" ...>
+            let p = i + 1
+            if p < n && is_tag_char(bytes[p]) {
+                let st = p
+                while p < n && is_tag_char(bytes[p]) { p += 1 }
+                let raw_tag = std.text.from_utf8_slice(bytes[st..p]) ?? ""
+                let tag = std.text.ascii_lower_str(raw_tag)
+                let attrs: Vec<Attr> = []
+                let self_closing = false
+
+                while p < n {
+                    while p < n && is_ws(bytes[p]) { p += 1 }
+                    if p >= n { break }
+                    if bytes[p] == '>' {
+                        p += 1
+                        break
+                    }
+                    if bytes[p] == '/' && p + 1 < n && bytes[p + 1] == '>' {
+                        self_closing = true
+                        p += 2
+                        break
+                    }
+                    let ast = p
+                    while p < n && !is_ws(bytes[p]) && bytes[p] != '=' && bytes[p] != '>' && bytes[p] != '/' {
+                        p += 1
+                    }
+                    if p == ast { p += 1; continue }
+                    let aname = std.text.ascii_lower_str(std.text.from_utf8_slice(bytes[ast..p]) ?? "")
+                    while p < n && is_ws(bytes[p]) { p += 1 }
+                    let aval = ""
+                    if p < n && bytes[p] == '=' {
+                        p += 1
+                        while p < n && is_ws(bytes[p]) { p += 1 }
+                        if p < n && (bytes[p] == '"' || bytes[p] == '\'') {
+                            let q = bytes[p]
+                            p += 1
+                            let vst = p
+                            let vnd = std.bytes.find_byte(bytes, p, n, q)
+                            aval = decode_entities(std.text.from_utf8_slice(bytes[vst..vnd]) ?? "")
+                            p = if vnd < n { vnd + 1 } else { n }
+                        } else {
+                            let vst = p
+                            while p < n && !is_ws(bytes[p]) && bytes[p] != '>' { p += 1 }
+                            aval = decode_entities(std.text.from_utf8_slice(bytes[vst..p]) ?? "")
+                        }
+                    }
+                    attrs.push(Attr { name: aname, val: aval })
+                }
+
+                let parent_id = stack[stack.len() - 1]
+                let is_void = self_closing || is_void_tag(tag)
+                let new_id = append_node(mut nodes, parent_id, .Element, move tag, "", move attrs)
+                if !is_void {
+                    stack.push(new_id)
+                }
+                i = p
+                continue
+            }
+        }
+        // Text node until next `<`
+        let next_lt = std.bytes.find_byte(bytes, i + 1, n, '<')
+        let txt = decode_entities(std.text.from_utf8_slice(bytes[i..next_lt]) ?? "")
+        if !txt.is_empty() {
+            let parent_id = stack[stack.len() - 1]
+            let _ = append_node(mut nodes, parent_id, .Text, "", move txt, [])
+        }
+        i = next_lt
+    }
+
+    Document { nodes: nodes }
+}
+
+pub fn Document.attr(doc: Document, node_id: u64, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    for a in doc.nodes[node_id].attrs {
+        if a.name == want { return .Some(a.val.clone()) }
+    }
+    .None
+}
+
+priv fn collect_text_rec(doc: Document, node_id: u64, mut out: std.bytes.Bytes) {
+    let nd = doc.nodes[node_id]
+    if nd.kind is .Text {
+        out.push_str(nd.text)
+    } else {
+        for ch in nd.children {
+            collect_text_rec(doc, ch, mut out)
+        }
+    }
+}
+
+pub fn Document.inner_text(doc: Document, node_id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_text_rec(doc, node_id, mut out)
+    out.to_str() ?? ""
+}
+
+priv struct SimpleSelector {
+    tag: str,
+    id: str,
+    classes: Vec<str>,
+    attr_name: str,
+    attr_val: Option<str>,
+}
+
+priv fn parse_simple_selector(raw: str) -> SimpleSelector {
+    let s = raw.trim()
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let tag = ""
+    let id = ""
+    let classes: Vec<str> = []
+    let attr_name = ""
+    let attr_val: Option<str> = .None
+
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '#' {
+            i += 1
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            id = std.text.from_utf8_slice(bytes[st..i]) ?? ""
+        } else if c == '.' {
+            i += 1
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            classes.push(std.text.from_utf8_slice(bytes[st..i]) ?? "")
+        } else if c == '[' {
+            i += 1
+            let end_b = std.bytes.find_byte(bytes, i, n, ']')
+            let inside = bytes[i..end_b]
+            let eq = std.bytes.find_byte(inside, 0, inside.len(), '=')
+            attr_name = std.text.ascii_lower_str(std.text.from_utf8_slice(inside[0..eq]) ?? "")
+            if eq < inside.len() {
+                let raw_v = (std.text.from_utf8_slice(inside[eq + 1..inside.len()]) ?? "").trim()
+                let vb: [u8] = raw_v
+                let cleaned = if vb.len() >= 2 && (vb[0] == '"' || vb[0] == '\'') {
+                    std.text.from_utf8_slice(vb[1..vb.len() - 1]) ?? ""
+                } else {
+                    raw_v
+                }
+                attr_val = .Some(cleaned)
+            }
+            i = if end_b < n { end_b + 1 } else { n }
+        } else {
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            let t = std.text.ascii_lower_str(std.text.from_utf8_slice(bytes[st..i]) ?? "")
+            if t != "*" { tag = t }
+        }
+    }
+    SimpleSelector { tag: tag, id: id, classes: classes, attr_name: attr_name, attr_val: attr_val }
+}
+
+priv fn has_class(class_attr: str, want: str) -> bool {
+    for part in class_attr.split(" ") {
+        if part.trim() == want { return true }
+    }
+    false
+}
+
+priv fn matches_simple(doc: Document, node_id: u64, sel: SimpleSelector) -> bool {
+    let nd = doc.nodes[node_id]
+    if !(nd.kind is .Element) { return false }
+    if !sel.tag.is_empty() && nd.tag != sel.tag { return false }
+    if !sel.id.is_empty() {
+        let got_id = doc.attr(node_id, "id") ?? ""
+        if got_id != sel.id { return false }
+    }
+    if sel.classes.len() > 0 {
+        let cls = doc.attr(node_id, "class") ?? ""
+        for want in sel.classes {
+            if !has_class(cls, want) { return false }
+        }
+    }
+    if !sel.attr_name.is_empty() {
+        if doc.attr(node_id, sel.attr_name) is .Some(v) {
+            if sel.attr_val is .Some(want_v) && v != want_v { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Query DOM nodes matching CSS selector (supports tag, `#id`, `.class`, `[attr=val]`,
+/// descendant `a b`, direct child `a > b`, and comma groups `h1, h2`).
+pub fn Document.select(doc: Document, selector: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for group in selector.split(",") {
+        let trimmed = group.trim()
+        if trimmed.is_empty() { continue }
+        // Split into combinator tokens (" > " or whitespace)
+        let norm = trimmed.replace(">", " > ")
+        let raw_tokens = norm.split(" ")
+        let parts: Vec<SimpleSelector> = []
+        let is_child: Vec<bool> = []
+        let next_child = false
+        for tok in raw_tokens {
+            let t = tok.trim()
+            if t.is_empty() { continue }
+            if t == ">" {
+                next_child = true
+            } else {
+                parts.push(parse_simple_selector(t))
+                is_child.push(next_child)
+                next_child = false
+            }
+        }
+        if parts.is_empty() { continue }
+
+        let last_idx = parts.len() - 1
+        let nid: u64 = 1
+        while nid < doc.nodes.len() {
+            if matches_simple(doc, nid, parts[last_idx]) {
+                // Walk ancestors upward to verify full combinator chain
+                let ok = true
+                let cur = nid
+                let pi = last_idx
+                while pi > 0 {
+                    let direct = is_child[pi]
+                    pi -= 1
+                    let parent_opt = doc.nodes[cur].parent
+                    if direct {
+                        if parent_opt is .Some(pid) && matches_simple(doc, pid, parts[pi]) {
+                            cur = pid
+                        } else {
+                            ok = false
+                            break
+                        }
+                    } else {
+                        let found_anc = false
+                        let anc = parent_opt
+                        while anc is .Some(aid) {
+                            if matches_simple(doc, aid, parts[pi]) {
+                                cur = aid
+                                found_anc = true
+                                break
+                            }
+                            anc = doc.nodes[aid].parent
+                        }
+                        if !found_anc {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if ok && seen.insert(nid) {
+                    out.push(nid)
+                }
+            }
+            nid += 1
+        }
+    }
+    out
+}
+
+/// CLI entrypoint: `<bin> <css_selector>` reads HTML on stdin, prints JSON array of matched nodes.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let selector = if args.len() > 0 { args[0] } else { "a" }
+    let ok = try {
+        let html = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let doc = parse_html(html)
+        let ids = doc.select(selector)
+        let out: Vec<MatchInfo> = Vec.with_capacity(ids.len())
+        for id in ids {
+            out.push(MatchInfo {
+                tag: doc.nodes[id].tag.clone(),
+                text: doc.inner_text(id).trim(),
+                href: doc.attr(id, "href") ?? "",
+            })
+        }
+        let json = std.json.encode(out)
+        std.sys.Stdio.write_out("$json\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "HTML5 tokenizer, entity decoding, and CSS selectors" {
+    let html = "<!doctype html><html><body><!-- ignore --><div id=\"main\" class=\"card active\"><ul class=\"nav\"><li><a class=\"btn primary\" href=\"/docs?a=1&amp;b=2\">Docs &amp; API</a></li><li><span data-role=\"tag\">v0.0.28</span></li></ul><p>Tom &amp; Jerry &#39;26</p></div></body></html>"
+    let doc = parse_html(html)
+
+    let links = doc.select("div#main > ul.nav a.btn[href]")
+    assert links.len() == 1
+    assert doc.inner_text(links[0]) == "Docs & API"
+    assert doc.attr(links[0], "href") == .Some("/docs?a=1&b=2")
+
+    let tagged = doc.select("[data-role=\"tag\"], p")
+    assert tagged.len() == 2
+    assert doc.inner_text(tagged[0]) == "v0.0.28"
+    assert doc.inner_text(tagged[1]) == "Tom & Jerry '26"
+}

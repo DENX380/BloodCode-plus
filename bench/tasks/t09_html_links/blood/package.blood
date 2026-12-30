@@ -1,0 +1,5 @@
+Package {
+    name: "t09_html_links"
+    version: "0.1.0"
+    entry: "t09_html_links.main"
+}

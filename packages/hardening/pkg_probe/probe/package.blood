@@ -1,0 +1,12 @@
+Package {
+    name: "pkg_probe"
+    version: "0.1.0"
+    entry: "pkg_probe.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "csv", caps: [] }
+        Dep { name: "yaml", caps: [] }
+        Dep { name: "regex", caps: [] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

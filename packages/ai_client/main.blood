@@ -1,0 +1,260 @@
+namespace ai_client
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenAiChatReq {
+    model: str,
+    messages: Vec<ChatMessage>,
+    stream: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AnthropicChatReq {
+    model: str,
+    max_tokens: u64,
+    messages: Vec<ChatMessage>,
+    stream: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseEvent {
+    event: str,
+    data: str,
+    id: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HttpPost {
+    url: str,
+    auth_header: str,
+    body: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HttpResp {
+    status: u64,
+    body: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LlmError {
+    Transport,
+    HttpStatus { status: u64 },
+    BadJson,
+}
+
+/// Full RFC-compliant Server-Sent Events (SSE) stream parser.
+/// Handles LF/CRLF, comments (`:`), multi-line `data:`, `event:`, `id:`, and `[DONE]`.
+pub fn parse_sse_events(raw: [u8]) -> Vec<SseEvent> {
+    let events: Vec<SseEvent> = Vec.new()
+    let cur_event = ""
+    let cur_id = ""
+    let cur_data = std.bytes.Bytes.new()
+    let has_data = false
+
+    let n = raw.len()
+    let at: u64 = 0
+    while at <= n {
+        let nl = if at < n { std.bytes.find_byte(raw, at, n, '\n') } else { n }
+        let end = if nl > at && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = raw[at..end]
+
+        if line.len() == 0 {
+            if has_data {
+                let ev_name = if cur_event.is_empty() { "message" } else { cur_event.clone() }
+                events.push(SseEvent {
+                    event: ev_name,
+                    data: cur_data.to_str() ?? "",
+                    id: cur_id.clone(),
+                })
+                cur_event = ""
+                cur_data.clear()
+                has_data = false
+            }
+        } else if line[0] != ':' {
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            let field = std.text.from_utf8_slice(line[0..colon]) ?? ""
+            let val_start = if colon < line.len() {
+                if colon + 1 < line.len() && line[colon + 1] == ' ' { colon + 2 } else { colon + 1 }
+            } else {
+                line.len()
+            }
+            let val = line[val_start..line.len()]
+            match field {
+                "data" => {
+                    if has_data { cur_data.push_byte('\n') }
+                    cur_data.push_bytes(val)
+                    has_data = true
+                },
+                "event" => {
+                    cur_event = std.text.from_utf8_slice(val) ?? ""
+                },
+                "id" => {
+                    cur_id = std.text.from_utf8_slice(val) ?? ""
+                },
+                _ => (),
+            }
+        }
+
+        if nl >= n { break }
+        at = nl + 1
+    }
+    if has_data {
+        let ev_name = if cur_event.is_empty() { "message" } else { cur_event.clone() }
+        events.push(SseEvent {
+            event: ev_name,
+            data: cur_data.to_str() ?? "",
+            id: cur_id.clone(),
+        })
+    }
+    events
+}
+
+@derive(std.Json)
+priv struct OpenAiDelta {
+    content: Option<str>,
+}
+
+@derive(std.Json)
+priv struct OpenAiChoice {
+    delta: OpenAiDelta,
+}
+
+@derive(std.Json)
+priv struct OpenAiChunk {
+    choices: Vec<OpenAiChoice>,
+}
+
+/// Extract concatenated assistant text from an OpenAI-compatible SSE stream.
+pub fn collect_openai_sse_text(raw: [u8]) -> str fails { LlmError } {
+    let events = parse_sse_events(raw)
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        if ev.data == "[DONE]" { break }
+        let chunk = try {
+            std.json.decode<OpenAiChunk>(ev.data)?
+        } catch {
+            std.json.Bad { .. } => fail .BadJson,
+        }
+        for ch in chunk.choices {
+            if ch.delta.content is .Some(txt) {
+                out.push_str(txt)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Swappable HTTP transport service for LLM providers (live HTTP or offline loopback).
+pub service LlmTransport {
+    fn post_json(req: HttpPost) -> HttpResp fails { LlmError }
+}
+
+/// Deterministic offline loopback layer emulating OpenAI SSE and Anthropic JSON endpoints.
+pub layer LlmTransport.Loopback: LlmTransport {
+    fn post_json(req: HttpPost) -> HttpResp fails { LlmError } {
+        if req.url.contains("/v1/chat/completions") {
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"
+            sse.push("data: {\"choices\":[{\"delta\":{\"content\":\"from Blood!\"}}]}\n\n")
+            sse.push("data: [DONE]\n\n")
+            HttpResp { status: 200, body: sse }
+        } else if req.url.contains("/v1/messages") {
+            HttpResp { status: 200, body: "{\"content\":\"ok-anthropic\"}" }
+        } else {
+            HttpResp { status: 404, body: "{\"error\":\"unknown_route\"}" }
+        }
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenAiConfig {
+    base_url: str,
+    api_key: str,
+    model: str,
+}
+
+pub fn complete_openai_stream(
+    cfg: OpenAiConfig,
+    prompt: str,
+) -> str needs { LlmTransport } fails { LlmError } {
+    let payload = OpenAiChatReq {
+        model: cfg.model.clone(),
+        messages: [ChatMessage { role: "user", content: prompt.clone() }],
+        stream: true,
+    }
+    let resp = LlmTransport.post_json(HttpPost {
+        url: "${cfg.base_url}/v1/chat/completions",
+        auth_header: "Bearer ${cfg.api_key}",
+        body: std.json.encode(payload),
+    })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status }
+    }
+    let body_bytes: [u8] = resp.body
+    collect_openai_sse_text(body_bytes)?
+}
+
+pub fn build_anthropic_payload(model: str, max_tokens: u64, prompt: str) -> str {
+    std.json.encode(AnthropicChatReq {
+        model: model.clone(),
+        max_tokens: max_tokens,
+        messages: [ChatMessage { role: "user", content: prompt.clone() }],
+        stream: false,
+    })
+}
+
+/// CLI entrypoint: reads raw SSE on stdin, prints parsed `Vec<SseEvent>` JSON (for differential verification).
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        if input.is_empty() {
+            let res: Result<str, LlmError> = provide { LlmTransport.Loopback } {
+                let cfg = OpenAiConfig { base_url: "http://local", api_key: "sk-test", model: "gpt-4o-mini" }
+                try complete_openai_stream(cfg, "hi")
+            }
+            let _ = build_anthropic_payload("claude-sonnet", 1024, "hi")
+            if res is .Ok(text) {
+                std.sys.Stdio.write_out("$text\n")?
+                true
+            } else {
+                false
+            }
+        } else {
+            let evs = parse_sse_events(input)
+            let json = std.json.encode(evs)
+            std.sys.Stdio.write_out("$json\n")?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "SSE parser handles comments, multiline data, CRLF, event and id" {
+    let raw = ": keepalive\r\nevent: delta\r\nid: 7\r\ndata: line1\r\ndata: line2\r\n\r\ndata: [DONE]\n\n"
+    let bytes: [u8] = raw
+    let evs = parse_sse_events(bytes)
+    assert evs.len() == 2
+    assert evs[0] == SseEvent { event: "delta", data: "line1\nline2", id: "7" }
+    assert evs[1] == SseEvent { event: "message", data: "[DONE]", id: "7" }
+}
+
+test "OpenAI streaming client works 100% offline via LlmTransport.Loopback" {
+    provide { LlmTransport.Loopback } {
+        let cfg = OpenAiConfig { base_url: "http://local", api_key: "sk-test", model: "gpt-4o" }
+        let text = complete_openai_stream(cfg, "ping")?
+        assert text == "Hello from Blood!"
+    }
+}
+
+test "Anthropic JSON payload encodes cleanly" {
+    let body = build_anthropic_payload("claude-3-7", 512, "hello")
+    assert body.contains("\"max_tokens\":512")
+    assert body.contains("\"role\":\"user\"")
+}

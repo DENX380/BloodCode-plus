@@ -1,0 +1,6 @@
+Package {
+    name: "r07_wasm_module"
+    version: "0.1.0"
+    entry: "r07_wasm_module.count_primes"
+    ffi: Ffi { symbols: ["count_primes", "fnv1a_bytes"] }
+}

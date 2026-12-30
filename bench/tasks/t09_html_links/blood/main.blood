@@ -1,0 +1,101 @@
+namespace t09_html_links
+
+fn decode_entities(s: str) -> str {
+    let n = s.len()
+    if std.text.find_byte_in(s, 0, n, '&') >= n {
+        return s.clone()
+    }
+    let out = std.text.Builder.new()
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let amp = std.text.find_byte_in(s, i, n, '&')
+        if amp > i { out.push_str_range(s, i, amp - i) }
+        if amp >= n { break }
+        let rem = s[amp..n]
+        if rem.starts_with("&amp;") { out.push_str("&"); i = amp + 5 }
+        else if rem.starts_with("&lt;") { out.push_str("<"); i = amp + 4 }
+        else if rem.starts_with("&gt;") { out.push_str(">"); i = amp + 4 }
+        else if rem.starts_with("&quot;") { out.push_str("\""); i = amp + 6 }
+        else if rem.starts_with("&#39;") { out.push_str("'"); i = amp + 5 }
+        else { out.push_str("&"); i = amp + 1 }
+    }
+    std.text.Builder.finish(move out)
+}
+
+fn find_href(tag: str) -> Option<str> {
+    let n = tag.len()
+    let i: u64 = 0
+    while i + 6 < n {
+        if tag[i..n].starts_with("href=\"") {
+            let start = i + 6
+            let end = std.text.find_byte_in(tag, start, n, '"')
+            if end < n {
+                let raw_h = tag[start..end].clone()
+                return .Some(decode_entities(raw_h))
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let n = raw.len()
+        let out = std.text.Builder.new()
+        let i: u64 = 0
+        let in_a = false
+        let cur_href = ""
+        let text_buf = std.text.Builder.new()
+
+        while i < n {
+            let lt = std.text.find_byte_in(raw, i, n, '<')
+            if in_a && lt > i {
+                text_buf.push_str_range(raw, i, lt - i)
+            }
+            if lt >= n { break }
+            if lt + 4 <= n && raw[lt..lt + 4] == "<!--" {
+                let p = lt + 4
+                let closed = n
+                while p + 3 <= n {
+                    if raw.byte(p) == '-' && raw.byte(p + 1) == '-' && raw.byte(p + 2) == '>' {
+                        closed = p + 3
+                        break
+                    }
+                    p += 1
+                }
+                i = closed
+                continue
+            }
+            let gt = std.text.find_byte_in(raw, lt + 1, n, '>')
+            if gt >= n { break }
+            let inner = raw[lt + 1..gt]
+            if inner.len() >= 2 && (inner.byte(0) == 'a' || inner.byte(0) == 'A') && (inner.byte(1) == ' ' || inner.byte(1) == '\t') {
+                if find_href(inner) is .Some(h) {
+                    in_a = true
+                    cur_href = h
+                    text_buf = std.text.Builder.new()
+                }
+            } else if inner == "/a" || inner == "/A" {
+                if in_a {
+                    let raw_t = std.text.Builder.finish(move text_buf)
+                    let txt = decode_entities(std.text.trim(raw_t))
+                    out.push_str("$cur_href\t$txt\n")
+                    in_a = false
+                    text_buf = std.text.Builder.new()
+                }
+            }
+            i = gt + 1
+        }
+
+        std.sys.Stdio.write_out(std.text.Builder.finish(move out))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

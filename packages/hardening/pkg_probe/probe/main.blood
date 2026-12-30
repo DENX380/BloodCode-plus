@@ -1,0 +1,244 @@
+namespace pkg_probe
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `pkg/csv` probe: parses RFC 4180 CSV from stdin -> JSON Vec<Vec<str>>
+// ---------------------------------------------------------------------------
+pub fn run_csv(input: str) -> str fails { csv.Error, std.Malformed } {
+    let data: [u8] = input
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    while cur.next_record(data, opts, mut rec)? is .Some(_) {
+        let cols: Vec<str> = Vec.with_capacity(rec.len())
+        let i: u64 = 0
+        while i < rec.len() {
+            cols.push(rec.field(i).to_str()?)
+            i += 1
+        }
+        rows.push(cols)
+    }
+    std.json.encode(rows)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream `pkg/yaml` probe: parses YAML 1.2.2 -> canonical JSON string
+// ---------------------------------------------------------------------------
+fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let kind = doc.kind(id)
+    match kind {
+        .Doc => {
+            match doc.first_child(id) {
+                .Some(child) => yaml_node_to_json(doc, child),
+                .None => "null",
+            }
+        }
+        .Seq => {
+            let out = "["
+            let first = true
+            let cur = doc.first_child(id)
+            while cur is .Some(cid) {
+                if !first { out = "$out," }
+                first = false
+                let elem = yaml_node_to_json(doc, cid)
+                out = "$out$elem"
+                cur = doc.next_child(id, cid)
+            }
+            "$out]"
+        }
+        .Map => {
+            let out = "{"
+            let first = true
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let val_opt = doc.next_child(id, kid)
+                match val_opt {
+                    .Some(vid) => {
+                        if !first { out = "$out," }
+                        first = false
+                        let kstr = match doc.as_str(kid) {
+                            .Some(s) => s,
+                            .None => "",
+                        }
+                        let kjson = std.json.encode(kstr)
+                        let vjson = yaml_node_to_json(doc, vid)
+                        out = "$out$kjson:$vjson"
+                        cur = doc.next_child(id, vid)
+                    }
+                    .None => {
+                        cur = .None
+                    }
+                }
+            }
+            "$out}"
+        }
+        .Scalar => {
+            let style = doc.scalar_style(id)
+            if style == .Plain {
+                if doc.is_null(id) {
+                    return "null"
+                }
+                if doc.as_bool(id) is .Some(b) {
+                    return if b { "true" } else { "false" }
+                }
+                if doc.as_i64(id) is .Some(n) {
+                    return "$n"
+                }
+            }
+            let s = match doc.as_str(id) {
+                .Some(v) => v,
+                .None => "",
+            }
+            std.json.encode(s)
+        }
+        .Alias => "null",
+    }
+}
+
+pub fn run_yaml(input: str) -> str fails { yaml.Error } {
+    let doc = yaml.parse(input)?
+    match doc.root_id() {
+        .Some(rid) => yaml_node_to_json(doc, rid),
+        .None => "null",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Upstream `pkg/regex` probe: compiles pattern & finds all non-overlapping matches
+// ---------------------------------------------------------------------------
+@derive(std.Json, std.Eq, std.Show)
+pub struct RegexReq {
+    pattern: str,
+    haystack: str,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct MatchSpan {
+    lo: u64,
+    hi: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RegexResp {
+    full_match: bool,
+    spans: Vec<MatchSpan>,
+}
+
+pub fn run_regex(raw_json: str) -> str fails { std.json.Bad, regex.Refused } {
+    let req = std.json.decode<RegexReq>(raw_json)?
+    let m = regex.Matcher.compile(req.pattern, regex.CompileOptions {})?
+    let full = m.matches(req.haystack)
+    let spans_raw = regex.find_all(m, req.haystack)
+    let spans: Vec<MatchSpan> = Vec.with_capacity(spans_raw.len())
+    let i: u64 = 0
+    while i < spans_raw.len() {
+        spans.push(MatchSpan { lo: spans_raw[i].lo, hi: spans_raw[i].hi })
+        i += 1
+    }
+    std.json.encode(RegexResp { full_match: full, spans: spans })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream `pkg/bsqlite` probe: executes DDL/DML statements + final SELECT on :memory:
+// ---------------------------------------------------------------------------
+@derive(std.Json, std.Eq, std.Show)
+pub struct SqlReq {
+    setup: Vec<str>,
+    query: str,
+}
+
+fn owned_val_to_json(v: bsqlite.OwnedVal) -> str fails { std.Malformed } {
+    match v {
+        .Null => "null",
+        .Int(n) => "$n",
+        .Real(x) => "$x",
+        .Text(bs) => std.json.encode(bs.view_of().to_str()?),
+        .Blob(bs) => std.json.encode(std.enc.hex_str(bs.view_of())),
+    }
+}
+
+pub fn run_bsqlite(raw_json: str) -> str needs { std.sys.Fs } fails { std.json.Bad, std.Malformed, bsqlite.Error } {
+    let req = std.json.decode<SqlReq>(raw_json)?
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+    let i: u64 = 0
+    while i < req.setup.len() {
+        let _ = db.exec(req.setup[i])?
+        i += 1
+    }
+    let rs = db.query(req.query)?
+    let out = "["
+    let r: u64 = 0
+    while r < rs.len() {
+        if r > 0 { out = "$out," }
+        out = "$out["
+        let c: u64 = 0
+        while c < rs.columns.len() {
+            if c > 0 { out = "$out," }
+            let cell_json = match rs.cell(r, c) {
+                .Some(cv) => owned_val_to_json(cv.clone())?,
+                .None => "null",
+            }
+            out = "$out$cell_json"
+            c += 1
+        }
+        out = "$out]"
+        r += 1
+    }
+    "$out]"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let mode = match std.sys.Env.arg(0) {
+        .Some(m) => m,
+        .None => "",
+    }
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = if mode == "csv" {
+            run_csv(raw)?
+        } else if mode == "yaml" {
+            run_yaml(raw)?
+        } else if mode == "regex" {
+            run_regex(raw)?
+        } else if mode == "bsqlite" {
+            run_bsqlite(raw)?
+        } else {
+            return 2
+        }
+        std.sys.Stdio.write_out("$out\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+        csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => false,
+        yaml.Error { .. } => false,
+        regex.Refused { .. } => false,
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "upstream pkg sanity: csv, yaml, regex, bsqlite" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let c = run_csv("a,b\n\"hello, \"\"world\"\"\",42\n")?
+            let y = run_yaml("name: blood\nnums:\n  - 1\n  - 2\nok: true\n")?
+            let r = run_regex("{\"pattern\":\"[a-z]+[0-9]+\",\"haystack\":\"xx12 yy345\"}")?
+            let s = run_bsqlite("{\"setup\":[\"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)\",\"INSERT INTO t VALUES (1,'alpha'),(2,'beta')\"],\"query\":\"SELECT id, v FROM t ORDER BY id\"}")?
+            c == "[[\"a\",\"b\"],[\"hello, \\\"world\\\"\",\"42\"]]"
+                && y == "{\"name\":\"blood\",\"nums\":[1,2],\"ok\":true}"
+                && r == "{\"full_match\":false,\"spans\":[{\"lo\":0,\"hi\":4},{\"lo\":5,\"hi\":10}]}"
+                && s == "[[1,\"alpha\"],[2,\"beta\"]]"
+        } catch {
+            csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => false,
+            yaml.Error { .. } => false,
+            regex.Refused { .. } => false,
+            std.json.Bad { .. } => false,
+            std.Malformed { .. } => false,
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false,
+        }
+    }
+    assert(ok)
+}

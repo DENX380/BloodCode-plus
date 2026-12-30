@@ -1,0 +1,58 @@
+namespace std_probe
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProbePayload {
+    id: i64,
+    text: str,
+    tags: Vec<str>,
+    flag: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProbeResult {
+    roundtrip: ProbePayload,
+    b64: str,
+    hex: str,
+    sha256: str,
+}
+
+pub fn process_json(raw: str) -> str fails { std.json.Bad } {
+    let p = std.json.decode<ProbePayload>(raw)?
+    let tb: [u8] = p.text
+    let res = ProbeResult {
+        roundtrip: p,
+        b64: std.enc.base64_str(tb, std.enc.Base64.Standard),
+        hex: std.enc.hex_str(tb),
+        sha256: std.enc.hex_32(std.crypto.sha256(tb)),
+    }
+    std.json.encode(res)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = process_json(raw)?
+        std.sys.Stdio.write_out("$out\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "probe roundtrip sanity" {
+    let sample = "{\"id\":42,\"text\":\"abc\",\"tags\":[\"x\"],\"flag\":true}"
+    let ok = try {
+        let out = process_json(sample)?
+        let parsed = std.json.decode<ProbeResult>(out)?
+        parsed.roundtrip.id == 42
+            && parsed.b64 == "YWJj"
+            && parsed.hex == "616263"
+            && parsed.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert(ok)
+}

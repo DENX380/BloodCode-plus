@@ -1,0 +1,5 @@
+Package {
+    name: "t08_sse_metrics"
+    version: "0.1.0"
+    entry: "t08_sse_metrics.main"
+}

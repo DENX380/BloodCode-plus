@@ -1,0 +1,122 @@
+namespace t01_csv_rollup
+
+@derive(Copy)
+priv struct Acc {
+    tx_count: u64,
+    net_cents: i64,
+    max_abs_cents: u64,
+}
+
+@derive(std.Json)
+pub struct AccountRow {
+    account: str,
+    tx_count: u64,
+    net_cents: i64,
+    max_abs_cents: u64,
+}
+
+@derive(std.Json)
+pub struct Summary {
+    total_rows: u64,
+    accounts: Vec<AccountRow>,
+}
+
+priv fn abs_u64(x: i64) -> u64 {
+    if x < 0 { (-x).to_u64() } else { x.to_u64() }
+}
+
+priv fn parse_i64_strict(data: [u8], from: u64, to: u64) -> i64 fails { std.Malformed } {
+    if from >= to { fail std.Malformed { at: from } }
+    let i = from
+    let neg = false
+    if data[i] == '-' {
+        neg = true
+        i += 1
+        if i >= to { fail std.Malformed { at: i } }
+    }
+    let acc: i64 = 0
+    while i < to {
+        let b = data[i]
+        if b < 48u8 || b > 57u8 { fail std.Malformed { at: i } }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        i += 1
+    }
+    if neg { -acc } else { acc }
+}
+
+pub fn rollup(data: [u8]) -> Summary fails { std.Malformed } {
+    let stats: Map<Vec<u8>, Acc> = Map.with_capacity(64)
+    let total_rows: u64 = 0
+    let n = data.len()
+    let at: u64 = 0
+    // Skip header line
+    if at < n {
+        let h_nl = std.bytes.find_byte(data, at, n, '\n')
+        at = h_nl + 1
+    }
+    while at < n {
+        let nl = std.bytes.find_byte(data, at, n, '\n')
+        let end = if nl > at && data[nl - 1] == '\r' { nl - 1 } else { nl }
+        if end > at {
+            let c1 = std.bytes.find_byte(data, at, end, ',')
+            if c1 >= end { fail std.Malformed { at: at } }
+            let c2 = std.bytes.find_byte(data, c1 + 1, end, ',')
+            if c2 >= end { fail std.Malformed { at: c1 } }
+            let c3 = std.bytes.find_byte(data, c2 + 1, end, ',')
+            if c3 >= end { fail std.Malformed { at: c2 } }
+
+            let acct = data[c1 + 1..c2]
+            let cents = parse_i64_strict(data, c2 + 1, c3)?
+            let mag = abs_u64(cents)
+            total_rows += 1
+
+            if stats.index_of_slice_opt(acct) is .Some(idx) {
+                stats.with_value_mut(idx) { mut a =>
+                    a.tx_count += 1
+                    a.net_cents += cents
+                    if mag > a.max_abs_cents { a.max_abs_cents = mag }
+                }
+            } else {
+                stats.insert(
+                    acct.to_vec(),
+                    Acc { tx_count: 1, net_cents: cents, max_abs_cents: mag },
+                )
+            }
+        }
+        at = nl + 1
+    }
+
+    let rows: Vec<AccountRow> = Vec.with_capacity(stats.len())
+    let ks = stats.keys_view()
+    let vs = stats.values_view()
+    let i: u64 = 0
+    while i < ks.len() {
+        let a = vs[i]
+        let name = std.text.from_utf8_slice(ks[i])?
+        rows.push(AccountRow {
+            account: name,
+            tx_count: a.tx_count,
+            net_cents: a.net_cents,
+            max_abs_cents: a.max_abs_cents,
+        })
+        i += 1
+    }
+    rows.sort_by { a, b => a.account.cmp(b.account) }
+    Summary { total_rows: total_rows, accounts: rows }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 { return 1 }
+    let ok = try {
+        let data = std.sys.Fs.read(args[0])?
+        let summary = rollup(data)?
+        let out = std.json.encode(summary)
+        std.sys.Stdio.write_out("$out\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

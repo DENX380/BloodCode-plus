@@ -1,0 +1,5 @@
+Package {
+    name: "r01_cli_tool"
+    version: "0.1.0"
+    entry: "r01_cli_tool.main"
+}

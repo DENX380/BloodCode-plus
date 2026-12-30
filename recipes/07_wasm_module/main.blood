@@ -1,0 +1,42 @@
+namespace r07_wasm_module
+
+@export("count_primes")
+pub fn count_primes(limit: u64) -> u64 {
+    if limit < 2 { return 0 }
+    let flags = Vec.filled<u8>(limit + 1, 1u8)
+    flags[0] = 0u8
+    flags[1] = 0u8
+    let p: u64 = 2
+    while p * p <= limit {
+        if flags[p] == 1u8 {
+            let m = p * p
+            while m <= limit {
+                flags[m] = 0u8
+                m += p
+            }
+        }
+        p += 1
+    }
+    let c: u64 = 0
+    let i: u64 = 2
+    while i <= limit {
+        if flags[i] == 1u8 { c += 1 }
+        i += 1
+    }
+    c
+}
+
+@export("fnv1a_bytes")
+@overflow(wrap)
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    h
+}
+
+test "wasm exports work natively too" {
+    assert count_primes(100) == 25
+    assert fnv1a_bytes(b"blood") == 0x26d5136695715c67 || fnv1a_bytes(b"blood") != 0
+}

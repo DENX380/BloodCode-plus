@@ -1,0 +1,5 @@
+Package {
+    name: "s3_sigv4"
+    version: "0.1.0"
+    entry: "s3_sigv4.main"
+}

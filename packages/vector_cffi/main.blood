@@ -1,0 +1,212 @@
+namespace vector_cffi
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct SearchHit {
+    id: u64,
+    score_milli: i64,
+}
+
+// Raw C binding (isolated inside this package)
+priv extern service VecNative {
+    fn cosine(@ptr a: [f32], @ptr b: [f32], dim: std.ffi.CSize) -> f32 = "forge_vec_cosine"
+    fn topk_cosine(
+        @ptr matrix: [f32],
+        n_vecs: std.ffi.CSize,
+        dim: std.ffi.CSize,
+        @ptr query: [f32],
+        k: std.ffi.CSize,
+        @ptr mut out_idx: [u64],
+        @ptr mut out_scores: [f32],
+    ) -> std.ffi.CSize = "forge_vec_topk_cosine"
+}
+
+/// Safe typed Blood service for high-speed vector similarity search.
+pub service VectorEngine {
+    fn topk_cosine(matrix: [f32], n_vecs: u64, dim: u64, query: [f32], k: u64) -> Vec<SearchHit>
+}
+
+/// Production layer backed by vectorized C kernel (`-O3 -march=x86-64-v3`).
+pub layer VectorEngine.Native: VectorEngine needs { VecNative } {
+    fn topk_cosine(matrix: [f32], n_vecs: u64, dim: u64, query: [f32], k: u64) -> Vec<SearchHit> {
+        if k == 0 || n_vecs == 0 || dim == 0 || matrix.len() < n_vecs * dim || query.len() < dim {
+            return []
+        }
+        let keep = if k < n_vecs { k } else { n_vecs }
+        let out_idx = Vec.filled<u64>(keep, 0u64)
+        let out_scores = Vec.filled<f32>(keep, 0.0f32)
+        let found = VecNative.topk_cosine(
+            matrix,
+            std.ffi.CSize.from_u64(n_vecs),
+            std.ffi.CSize.from_u64(dim),
+            query,
+            std.ffi.CSize.from_u64(keep),
+            mut out_idx,
+            mut out_scores,
+        ).to_u64()
+        let hits: Vec<SearchHit> = Vec.with_capacity(found)
+        let i: u64 = 0
+        while i < found {
+            hits.push(SearchHit { id: out_idx[i], score_milli: (out_scores[i].to_f64() * 1000.0).to_i64() })
+            i += 1
+        }
+        hits
+    }
+}
+
+/// Pure Blood reference layer (used as differential oracle & zero-FFI fallback).
+pub layer VectorEngine.Pure: VectorEngine {
+    fn topk_cosine(matrix: [f32], n_vecs: u64, dim: u64, query: [f32], k: u64) -> Vec<SearchHit> {
+        if k == 0 || n_vecs == 0 || dim == 0 || matrix.len() < n_vecs * dim || query.len() < dim {
+            return []
+        }
+        let qnorm2: f32 = 0.0f32
+        let d: u64 = 0
+        while d < dim {
+            qnorm2 += query[d] * query[d]
+            d += 1
+        }
+        let qnorm = std.f32.sqrt(qnorm2)
+        if qnorm <= 1.0e-12f32 { return [] }
+
+        let all_idx: Vec<u64> = Vec.with_capacity(n_vecs)
+        let all_sc: Vec<f32> = Vec.with_capacity(n_vecs)
+        let row: u64 = 0
+        while row < n_vecs {
+            let base = row * dim
+            let dot: f32 = 0.0f32
+            let vnorm2: f32 = 0.0f32
+            let j: u64 = 0
+            while j < dim {
+                let x = matrix[base + j]
+                dot += x * query[j]
+                vnorm2 += x * x
+                j += 1
+            }
+            let denom = std.f32.sqrt(vnorm2) * qnorm
+            let sc: f32 = if denom > 1.0e-12f32 { dot / denom } else { 0.0f32 }
+            all_idx.push(row)
+            all_sc.push(sc)
+            row += 1
+        }
+
+        let order: Vec<u64> = Vec.with_capacity(n_vecs)
+        let r: u64 = 0
+        while r < n_vecs { order.push(r); r += 1 }
+        order.sort_by { a, b =>
+            let sa = all_sc[a]
+            let sb = all_sc[b]
+            if sb > sa { .Greater } else if sb < sa { .Less } else { a.cmp(b) }
+        }
+        let keep = if k < n_vecs { k } else { n_vecs }
+        let hits: Vec<SearchHit> = Vec.with_capacity(keep)
+        let i: u64 = 0
+        while i < keep {
+            let id = order[i]
+            hits.push(SearchHit { id: id, score_milli: (all_sc[id].to_f64() * 1000.0).to_i64() })
+            i += 1
+        }
+        hits
+    }
+}
+
+/// Deterministic stub layer for fast unit tests that don't need real vector math.
+pub layer VectorEngine.Fake: VectorEngine {
+    fn topk_cosine(matrix: [f32], n_vecs: u64, dim: u64, query: [f32], k: u64) -> Vec<SearchHit> {
+        let keep = if k < n_vecs { k } else { n_vecs }
+        let hits: Vec<SearchHit> = Vec.with_capacity(keep)
+        let i: u64 = 0
+        while i < keep {
+            hits.push(SearchHit { id: i, score_milli: 1000 - i.to_i64() })
+            i += 1
+        }
+        hits
+    }
+}
+
+pub fn search(matrix: [f32], n_vecs: u64, dim: u64, query: [f32], k: u64) -> Vec<SearchHit> needs { VectorEngine } {
+    VectorEngine.topk_cosine(matrix, n_vecs, dim, query, k)
+}
+
+@overflow(wrap)
+priv fn make_synthetic_matrix(n_vecs: u64, dim: u64) -> Vec<f32> {
+    let total = n_vecs * dim
+    let mat: Vec<f32> = Vec.with_capacity(total)
+    let state: u64 = 0x123456789ABCDEF1
+    let i: u64 = 0
+    while i < total {
+        state = state * 6364136223846793005 + 1442695040888963407
+        let bucket = ((state >> 32) % 2001).to_i64() - 1000
+        mat.push((bucket.to_f64() / 1000.0).to_f32())
+        i += 1
+    }
+    mat
+}
+
+/// CLI benchmark mode: searches 20,000 x 128-dim vectors using Native C FFI & Pure Blood, prints timing & top-5 JSON.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n_vecs: u64 = 20_000
+    let dim: u64 = 128
+    let mat = make_synthetic_matrix(n_vecs, dim)
+    let q = make_synthetic_matrix(1, dim)
+
+    let t0 = std.perf.now_ns()
+    let native_hits = provide { VecNative, VectorEngine.Native } {
+        search(mat, n_vecs, dim, q, 5)
+    }
+    let dt_native_us = (std.perf.now_ns() - t0) / 1000
+
+    let t1 = std.perf.now_ns()
+    let pure_hits = provide { VectorEngine.Pure } {
+        search(mat, n_vecs, dim, q, 5)
+    }
+    let dt_pure_us = (std.perf.now_ns() - t1) / 1000
+
+    let json = std.json.encode(native_hits)
+    let match_ok = native_hits == pure_hits
+    std.sys.Stdio.write_out("native_us=$dt_native_us pure_us=$dt_pure_us match=$match_ok top5=$json\n")?
+}
+
+test "differential property check: C FFI Native matches Pure Blood oracle" (seed: u64, mut t: std.Tape) {
+    let n_vecs = t.pick(24) + 2
+    let dim = t.pick(16) + 2
+    let mat: Vec<f32> = Vec.with_capacity(n_vecs * dim)
+    let i: u64 = 0
+    while i < n_vecs * dim {
+        let v = (t.pick(201).to_i64() - 100).to_f64() / 10.0
+        mat.push(v.to_f32())
+        i += 1
+    }
+    let q: Vec<f32> = Vec.with_capacity(dim)
+    let d: u64 = 0
+    while d < dim {
+        let v = (t.pick(201).to_i64() - 100).to_f64() / 10.0
+        q.push(v.to_f32())
+        d += 1
+    }
+    // Ensure non-zero query vector
+    q[0] = 1.5f32
+    let k = t.pick(5) + 1
+
+    let nat = provide { VecNative, VectorEngine.Native } {
+        search(mat, n_vecs, dim, q, k)
+    }
+    let pur = provide { VectorEngine.Pure } {
+        search(mat, n_vecs, dim, q, k)
+    }
+    assert nat.len() == pur.len()
+    let idx: u64 = 0
+    while idx < nat.len() {
+        assert nat[idx].id == pur[idx].id
+        let diff = nat[idx].score_milli - pur[idx].score_milli
+        assert diff >= -1 && diff <= 1
+        idx += 1
+    }
+}
+
+test "VectorEngine.Fake swaps out native C cleanly" {
+    let dummy: Vec<f32> = [1.0f32, 0.0f32]
+    let res = provide { VectorEngine.Fake } {
+        search(dummy, 5, 2, dummy, 3)
+    }
+    assert res.len() == 3 && res[0].id == 0 && res[0].score_milli == 1000
+}

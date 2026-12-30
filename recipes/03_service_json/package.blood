@@ -1,0 +1,5 @@
+Package {
+    name: "r03_service_json"
+    version: "0.1.0"
+    entry: "r03_service_json.main"
+}

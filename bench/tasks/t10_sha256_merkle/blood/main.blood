@@ -1,0 +1,54 @@
+namespace t10_sha256_merkle
+
+fn hash_pair(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let pair = Vec.with_capacity<u8>(64)
+    let i: u64 = 0
+    while i < 32 { pair.push(a[i]); i += 1 }
+    let j: u64 = 0
+    while j < 32 { pair.push(b[j]); j += 1 }
+    std.crypto.sha256(pair.view_of())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let n = raw.len()
+        let nodes: Vec<[u8; 32]> = []
+        let pos: u64 = 0
+        while pos < n {
+            let nl = std.text.find_byte_in(raw, pos, n, '\n')
+            let end = if nl > pos && raw.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            if end > pos {
+                let slice_b: [u8] = raw[pos..end]
+                nodes.push(std.crypto.sha256(slice_b))
+            }
+            if nl >= n { break }
+            pos = nl + 1
+        }
+        let root: [u8; 32] = if nodes.len() == 0 {
+            let empty: [u8] = ""
+            std.crypto.sha256(empty)
+        } else {
+            while nodes.len() > 1 {
+                let cur_n = nodes.len()
+                let nxt: Vec<[u8; 32]> = Vec.with_capacity((cur_n + 1) / 2)
+                let i: u64 = 0
+                while i < cur_n {
+                    let left = nodes[i]
+                    let right = if i + 1 < cur_n { nodes[i + 1] } else { left }
+                    nxt.push(hash_pair(left, right))
+                    i += 2
+                }
+                nodes = nxt
+            }
+            nodes[0]
+        }
+        let hex = std.enc.hex_32(root)
+        std.sys.Stdio.write_out("$hex\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

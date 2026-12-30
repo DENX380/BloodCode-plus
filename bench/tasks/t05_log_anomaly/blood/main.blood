@@ -1,0 +1,116 @@
+namespace t05_log_anomaly
+
+priv struct RouteData {
+    err_5xx: u64,
+    lats: Vec<u64>,
+}
+
+@derive(std.Json)
+pub struct Anomaly {
+    route: str,
+    count: u64,
+    err_bps: u64,
+    p95_us: u64,
+}
+
+@derive(std.Json)
+pub struct Report {
+    total_lines: u64,
+    anomalies: Vec<Anomaly>,
+}
+
+priv fn parse_u64_ascii(data: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    let i = from
+    while i < to {
+        let b = data[i]
+        if b >= 48u8 && b <= 57u8 {
+            v = v * 10 + (b - 48u8).to_u64()
+        }
+        i += 1
+    }
+    v
+}
+
+pub fn analyze(data: [u8]) -> Report {
+    let routes: Map<Vec<u8>, RouteData> = Map.with_capacity(256)
+    let total_lines: u64 = 0
+    let n = data.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(data, at, n, '\n')
+        if nl > at {
+            let s1 = std.bytes.find_byte(data, at, nl, ' ')
+            let s2 = std.bytes.find_byte(data, s1 + 1, nl, ' ')
+            let s3 = std.bytes.find_byte(data, s2 + 1, nl, ' ')
+            let s4 = std.bytes.find_byte(data, s3 + 1, nl, ' ')
+            let route = data[s2 + 1..s3]
+            let status = parse_u64_ascii(data, s3 + 1, s4)
+            let lat = parse_u64_ascii(data, s4 + 1, nl)
+            let is_err: u64 = if status >= 500 { 1 } else { 0 }
+            total_lines += 1
+
+            if routes.index_of_slice_opt(route) is .Some(idx) {
+                routes.with_value_mut(idx) { mut rd =>
+                    rd.err_5xx += is_err
+                    rd.lats.push(lat)
+                }
+            } else {
+                let ls: Vec<u64> = Vec.with_capacity(32)
+                ls.push(lat)
+                routes.insert(route.to_vec(), RouteData { err_5xx: is_err, lats: ls })
+            }
+        }
+        at = nl + 1
+    }
+
+    let anomalies: Vec<Anomaly> = Vec.new()
+    let total_routes = routes.len()
+    let idx: u64 = 0
+    while idx < total_routes {
+        let route_str = std.text.from_utf8_slice(routes.keys_view()[idx]) ?? ""
+        let mut_err: u64 = 0
+        let mut_cnt: u64 = 0
+        let mut_p95: u64 = 0
+        routes.with_value_mut(idx) { mut rd =>
+            rd.lats.sort()
+            mut_cnt = rd.lats.len()
+            mut_err = rd.err_5xx
+            let p95_idx = ((mut_cnt - 1) * 95) / 100
+            mut_p95 = rd.lats[p95_idx]
+        }
+        let err_bps = (mut_err * 10000) / mut_cnt
+        if err_bps >= 2000 || mut_p95 >= 150000 {
+            anomalies.push(Anomaly {
+                route: route_str,
+                count: mut_cnt,
+                err_bps: err_bps,
+                p95_us: mut_p95,
+            })
+        }
+        idx += 1
+    }
+
+    anomalies.sort_by { a, b =>
+        match b.p95_us.cmp(a.p95_us) {
+            .Equal => a.route.cmp(b.route),
+            other => other,
+        }
+    }
+    Report { total_lines: total_lines, anomalies: anomalies }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 { return 1 }
+    let ok = try {
+        let data = std.sys.Fs.read(args[0])?
+        let rep = analyze(data)
+        let json = std.json.encode(rep)
+        std.sys.Stdio.write_out("$json\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

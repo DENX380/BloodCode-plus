@@ -1,0 +1,46 @@
+namespace r02_effects_testing
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CacheItem {
+    value: str,
+    expires_at_ns: u64,
+}
+
+priv fn cache_file() -> str needs { std.sys.Env } {
+    std.sys.Env.var("CACHE_PATH") ?? "/cache/token.json"
+}
+
+pub fn put_token(val: str, ttl_secs: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let exp = std.sys.Clock.now() + ttl_secs * 1_000_000_000
+    let json = std.json.encode(CacheItem { value: val.clone(), expires_at_ns: exp })
+    std.sys.write_text(cache_file(), json)?
+}
+
+pub fn get_token() -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = cache_file()
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let item = std.json.decode<CacheItem>(std.sys.Fs.read_text(path)?)?
+    if std.sys.Clock.now() >= item.expires_at_ns { .None } else { .Some(item.value) }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    put_token("demo", 60)?
+    let got = get_token()? ?? "expired"
+    std.sys.Stdio.write_out("token=$got\n")?
+}
+
+test "deterministic TTL expiry without disk or sleep" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Env.Test.set("CACHE_PATH", "/cache/session.json")
+        assert get_token()? is .None
+        put_token("secret-42", 30)?
+        assert get_token()? == .Some("secret-42")
+        std.sys.Clock.Test.advance(std.time.seconds(29))
+        assert get_token()? == .Some("secret-42")
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert get_token()? is .None
+    }
+}

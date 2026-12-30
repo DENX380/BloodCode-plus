@@ -1,0 +1,479 @@
+namespace browser_cdp
+
+@derive(std.Eq, std.Show)
+pub struct CdpFault {
+    code: i64,
+    message: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WsOpcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub fn opcode_to_u8(op: WsOpcode) -> u8 {
+    match op {
+        .Continuation => 0u8,
+        .Text => 1u8,
+        .Binary => 2u8,
+        .Close => 8u8,
+        .Ping => 9u8,
+        .Pong => 10u8,
+    }
+}
+
+pub fn opcode_from_u8(b: u8) -> WsOpcode fails { CdpFault } {
+    if b == 0u8 { return .Continuation }
+    if b == 1u8 { return .Text }
+    if b == 2u8 { return .Binary }
+    if b == 8u8 { return .Close }
+    if b == 9u8 { return .Ping }
+    if b == 10u8 { return .Pong }
+    fail CdpFault { code: -32001, message: "unsupported websocket opcode" }
+}
+
+@derive(std.Eq, std.Show)
+pub struct WsFrame {
+    fin: bool,
+    opcode: WsOpcode,
+    masked: bool,
+    payload: Vec<u8>,
+}
+
+/// RFC 6455 WebSocket binary frame encoder (supports 7-bit, 16-bit, and 64-bit payload lengths + client masking).
+pub fn encode_ws_frame(fin: bool, op: WsOpcode, payload: [u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
+    let n = payload.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 14)
+    let b0: u8 = opcode_to_u8(op) | (if fin { 0x80u8 } else { 0u8 })
+    out.push(b0)
+
+    let masked = match mask_key {
+        .Some(_) => true,
+        .None => false,
+    }
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0u8 }
+
+    if n < 126 {
+        out.push(mask_bit | n.to_u8())
+    } else if n <= 65535 {
+        out.push(mask_bit | 126u8)
+        out.push(((n >> 8) & 0xFF).to_u8())
+        out.push((n & 0xFF).to_u8())
+    } else {
+        out.push(mask_bit | 127u8)
+        out.push(((n >> 56) & 0xFF).to_u8())
+        out.push(((n >> 48) & 0xFF).to_u8())
+        out.push(((n >> 40) & 0xFF).to_u8())
+        out.push(((n >> 32) & 0xFF).to_u8())
+        out.push(((n >> 24) & 0xFF).to_u8())
+        out.push(((n >> 16) & 0xFF).to_u8())
+        out.push(((n >> 8) & 0xFF).to_u8())
+        out.push((n & 0xFF).to_u8())
+    }
+
+    match mask_key {
+        .Some(mk) => {
+            out.push(mk[0])
+            out.push(mk[1])
+            out.push(mk[2])
+            out.push(mk[3])
+            let i: u64 = 0
+            while i < n {
+                out.push(payload[i] ^ mk[i & 3])
+                i += 1
+            }
+        }
+        .None => {
+            let i: u64 = 0
+            while i < n {
+                out.push(payload[i])
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// RFC 6455 WebSocket binary frame decoder returning `(frame, bytes_consumed)`.
+pub fn decode_ws_frame(buf: [u8]) -> (WsFrame, u64) fails { CdpFault } {
+    if buf.len() < 2 {
+        fail CdpFault { code: -32002, message: "truncated ws frame header" }
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    let fin = (b0 & 0x80u8) != 0u8
+    let op = opcode_from_u8(b0 & 0x0Fu8)?
+    let masked = (b1 & 0x80u8) != 0u8
+    let len_code = (b1 & 0x7Fu8).to_u64()
+    let pos: u64 = 2
+    let plen: u64 = 0
+
+    if len_code < 126 {
+        plen = len_code
+    } else if len_code == 126 {
+        if buf.len() < 4 {
+            fail CdpFault { code: -32002, message: "truncated 16-bit ws length" }
+        }
+        plen = (buf[2].to_u64() << 8) | buf[3].to_u64()
+        pos = 4
+    } else {
+        if buf.len() < 10 {
+            fail CdpFault { code: -32002, message: "truncated 64-bit ws length" }
+        }
+        plen = (buf[2].to_u64() << 56)
+            | (buf[3].to_u64() << 48)
+            | (buf[4].to_u64() << 40)
+            | (buf[5].to_u64() << 32)
+            | (buf[6].to_u64() << 24)
+            | (buf[7].to_u64() << 16)
+            | (buf[8].to_u64() << 8)
+            | buf[9].to_u64()
+        pos = 10
+    }
+
+    let mask_bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if buf.len() < pos + 4 {
+            fail CdpFault { code: -32002, message: "truncated ws mask key" }
+        }
+        mask_bytes = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]
+        pos += 4
+    }
+
+    if buf.len() < pos + plen {
+        fail CdpFault { code: -32002, message: "truncated ws payload" }
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    let i: u64 = 0
+    while i < plen {
+        let raw_b = buf[pos + i]
+        let dec_b = if masked { raw_b ^ mask_bytes[i & 3] } else { raw_b }
+        payload.push(dec_b)
+        i += 1
+    }
+
+    let frame = WsFrame { fin: fin, opcode: op, masked: masked, payload: payload }
+    (frame, pos + plen)
+}
+
+// ---------------------------------------------------------------------------
+// Chrome DevTools Protocol (CDP) JSON-RPC 2.0 typed models & service
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NavigateParams {
+    url: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NavigateResult {
+    frame_id: str,
+    loader_id: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EvalParams {
+    expression: str,
+    return_by_value: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EvalResult {
+    value_type: str,
+    value_json: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuerySelectorParams {
+    node_id: u64,
+    selector: str,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct QuerySelectorResult {
+    node_id: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClickParams {
+    event_type: str,
+    x: i64,
+    y: i64,
+    button: str,
+    click_count: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CdpEnvelope {
+    id: u64,
+    method: str,
+    session_id: str,
+    params_json: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CdpReply {
+    id: u64,
+    ok: bool,
+    result_json: str,
+    error_code: i64,
+    error_message: str,
+}
+
+pub fn build_cdp_frame(env: CdpEnvelope, mask_key: [u8; 4]) -> Vec<u8> {
+    let encoded = std.json.encode(env)
+    let raw_bytes: [u8] = encoded
+    encode_ws_frame(true, .Text, raw_bytes, .Some(mask_key))
+}
+
+/// Swappable CDP transport service (production WebSocket/Chrome vs offline Loopback).
+pub service CdpTransport {
+    fn send_command(env: CdpEnvelope) -> CdpReply fails { CdpFault }
+}
+
+/// Deterministic offline Loopback Chromium simulator for zero-browser agent tests.
+pub layer CdpTransport.Loopback: CdpTransport {
+    fn send_command(env: CdpEnvelope) -> CdpReply fails { CdpFault } {
+        if env.method == "Page.navigate" {
+            let p = try {
+                std.json.decode<NavigateParams>(env.params_json)?
+            } catch {
+                std.json.Bad { .. } => fail CdpFault { code: -32602, message: "invalid NavigateParams" },
+            }
+            if !p.url.starts_with("http://") && !p.url.starts_with("https://") {
+                return CdpReply {
+                    id: env.id,
+                    ok: false,
+                    result_json: "",
+                    error_code: -32000,
+                    error_message: "Cannot navigate to invalid URL",
+                }
+            }
+            let res = NavigateResult { frame_id: "FRAME-MAIN-1", loader_id: "LOADER-1" }
+            return CdpReply {
+                id: env.id,
+                ok: true,
+                result_json: std.json.encode(res),
+                error_code: 0,
+                error_message: "",
+            }
+        }
+        if env.method == "Runtime.evaluate" {
+            let p = try {
+                std.json.decode<EvalParams>(env.params_json)?
+            } catch {
+                std.json.Bad { .. } => fail CdpFault { code: -32602, message: "invalid EvalParams" },
+            }
+            let res = if p.expression == "document.title" {
+                EvalResult { value_type: "string", value_json: "\"Blood Forge Test Page\"" }
+            } else if p.expression == "1 + 2" {
+                EvalResult { value_type: "number", value_json: "3" }
+            } else {
+                EvalResult { value_type: "undefined", value_json: "null" }
+            }
+            return CdpReply {
+                id: env.id,
+                ok: true,
+                result_json: std.json.encode(res),
+                error_code: 0,
+                error_message: "",
+            }
+        }
+        if env.method == "DOM.querySelector" {
+            let p = try {
+                std.json.decode<QuerySelectorParams>(env.params_json)?
+            } catch {
+                std.json.Bad { .. } => fail CdpFault { code: -32602, message: "invalid QuerySelectorParams" },
+            }
+            let found_id: u64 = if p.selector == "#submit" { 42 } else { 0 }
+            let res = QuerySelectorResult { node_id: found_id }
+            return CdpReply {
+                id: env.id,
+                ok: true,
+                result_json: std.json.encode(res),
+                error_code: 0,
+                error_message: "",
+            }
+        }
+        if env.method == "Input.dispatchMouseEvent" {
+            let _ = try {
+                std.json.decode<ClickParams>(env.params_json)?
+            } catch {
+                std.json.Bad { .. } => fail CdpFault { code: -32602, message: "invalid ClickParams" },
+            }
+            return CdpReply {
+                id: env.id,
+                ok: true,
+                result_json: "{}",
+                error_code: 0,
+                error_message: "",
+            }
+        }
+        CdpReply {
+            id: env.id,
+            ok: false,
+            result_json: "",
+            error_code: -32601,
+            error_message: "Method not found",
+        }
+    }
+}
+
+pub fn page_navigate(id: u64, session_id: str, url: str) -> NavigateResult needs { CdpTransport } fails { CdpFault } {
+    let env = CdpEnvelope {
+        id: id,
+        method: "Page.navigate",
+        session_id: session_id.clone(),
+        params_json: std.json.encode(NavigateParams { url: url.clone() }),
+    }
+    let reply = CdpTransport.send_command(env)?
+    if !reply.ok {
+        fail CdpFault { code: reply.error_code, message: reply.error_message }
+    }
+    try {
+        std.json.decode<NavigateResult>(reply.result_json)?
+    } catch {
+        std.json.Bad { .. } => fail CdpFault { code: -32603, message: "malformed NavigateResult" },
+    }
+}
+
+pub fn runtime_eval(id: u64, session_id: str, expr: str) -> EvalResult needs { CdpTransport } fails { CdpFault } {
+    let env = CdpEnvelope {
+        id: id,
+        method: "Runtime.evaluate",
+        session_id: session_id.clone(),
+        params_json: std.json.encode(EvalParams { expression: expr.clone(), return_by_value: true }),
+    }
+    let reply = CdpTransport.send_command(env)?
+    if !reply.ok {
+        fail CdpFault { code: reply.error_code, message: reply.error_message }
+    }
+    try {
+        std.json.decode<EvalResult>(reply.result_json)?
+    } catch {
+        std.json.Bad { .. } => fail CdpFault { code: -32603, message: "malformed EvalResult" },
+    }
+}
+
+pub fn dom_query(id: u64, session_id: str, root_node: u64, selector: str) -> u64 needs { CdpTransport } fails { CdpFault } {
+    let env = CdpEnvelope {
+        id: id,
+        method: "DOM.querySelector",
+        session_id: session_id.clone(),
+        params_json: std.json.encode(QuerySelectorParams { node_id: root_node, selector: selector.clone() }),
+    }
+    let reply = CdpTransport.send_command(env)?
+    if !reply.ok {
+        fail CdpFault { code: reply.error_code, message: reply.error_message }
+    }
+    let parsed = try {
+        std.json.decode<QuerySelectorResult>(reply.result_json)?
+    } catch {
+        std.json.Bad { .. } => fail CdpFault { code: -32603, message: "malformed QuerySelectorResult" },
+    }
+    parsed.node_id
+}
+
+// CLI mode for differential testing of RFC 6455 WebSocket frame codec:
+// Reads JSON `{"fin":bool,"opcode":u8,"mask_hex":str,"payload_hex":str}`, outputs `{"frame_hex":str,"decoded_hex":str,"fin":bool,"opcode":u8,"masked":bool,"consumed":u64}`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsProbeIn {
+    fin: bool,
+    opcode: u8,
+    mask_hex: str,
+    payload_hex: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsProbeOut {
+    frame_hex: str,
+    decoded_hex: str,
+    fin: bool,
+    opcode: u8,
+    masked: bool,
+    consumed: u64,
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    if std.sys.Env.arg(0) is .Some(flag) && flag == "--loopback" {
+        let ok = provide { CdpTransport.Loopback } {
+            try {
+                let nav = page_navigate(1, "SID-CLI", "https://example.com")?
+                let ev = runtime_eval(2, "SID-CLI", "document.title")?
+                let nid = dom_query(3, "SID-CLI", 1, "#submit")?
+                let line = "{\"frame\":\"${nav.frame_id}\",\"eval\":${ev.value_json},\"node\":$nid}"
+                std.sys.Stdio.write_out("$line\n")?
+                true
+            } catch {
+                CdpFault { .. } => false,
+                std.sys.IoError { .. } => false,
+            }
+        }
+        return if ok { 0 } else { 1 }
+    }
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let inp = std.json.decode<WsProbeIn>(raw)?
+        let op = opcode_from_u8(inp.opcode)?
+        let payload = std.enc.hex_decode_vec(inp.payload_hex)?
+        let mk: Option<[u8; 4]> = if inp.mask_hex.len() == 8 {
+            let mb = std.enc.hex_decode_vec(inp.mask_hex)?
+            .Some([mb[0], mb[1], mb[2], mb[3]])
+        } else {
+            .None
+        }
+        let encoded = encode_ws_frame(inp.fin, op, payload.view_of(), mk)
+        let (dec, consumed) = decode_ws_frame(encoded.view_of())?
+        let out = WsProbeOut {
+            frame_hex: std.enc.hex_str(encoded.view_of()),
+            decoded_hex: std.enc.hex_str(dec.payload.view_of()),
+            fin: dec.fin,
+            opcode: opcode_to_u8(dec.opcode),
+            masked: dec.masked,
+            consumed: consumed,
+        }
+        let line = std.json.encode(out)
+        std.sys.Stdio.write_out("$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+        CdpFault { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "rfc6455 ws frame encode and decode roundtrip" {
+    let msg: [u8] = "hello cdp"
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire = encode_ws_frame(true, .Text, msg, .Some(mask))
+    assert(wire.len() == 2 + 4 + 9)
+    let ok = try {
+        let (frame, used) = decode_ws_frame(wire.view_of())?
+        used == wire.len() && frame.fin && frame.masked && frame.opcode == .Text && frame.payload.len() == 9
+    } catch {
+        CdpFault { .. } => false,
+    }
+    assert(ok)
+}
+
+test "cdp loopback workflow runs 100% offline" {
+    provide { CdpTransport.Loopback } {
+        let ok = try {
+            let nav = page_navigate(1, "SID-1", "https://example.com")?
+            let ev = runtime_eval(2, "SID-1", "document.title")?
+            let nid = dom_query(3, "SID-1", 1, "#submit")?
+            nav.frame_id == "FRAME-MAIN-1" && ev.value_type == "string" && nid == 42
+        } catch {
+            CdpFault { .. } => false,
+        }
+        assert(ok)
+    }
+}

@@ -1,0 +1,59 @@
+namespace t04_rle_codec
+
+priv fn encode(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2 + 16)
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        let run: u64 = 1
+        while i + run < n && data[i + run] == b && run < 255 {
+            run += 1
+        }
+        out.push_byte(run.to_u8())
+        out.push_byte(b)
+        i += run
+    }
+    out
+}
+
+priv fn decode(data: [u8]) -> std.bytes.Bytes fails { std.Malformed } {
+    if data.len() % 2 != 0 {
+        fail std.Malformed { at: data.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let i: u64 = 0
+    while i < data.len() {
+        let cnt = data[i].to_u64()
+        let b = data[i + 1]
+        if cnt == 0 {
+            fail std.Malformed { at: i }
+        }
+        let k: u64 = 0
+        while k < cnt {
+            out.push_byte(b)
+            k += 1
+        }
+        i += 2
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 { return 1 }
+    let ok = try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let res = match args[0] {
+            "encode" => encode(input),
+            "decode" => decode(input)?,
+            _ => fail std.Malformed { at: 0 },
+        }
+        std.sys.Stdio.write_out(res)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

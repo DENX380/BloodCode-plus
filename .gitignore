@@ -1,5 +1,15 @@
 .work/
+.blood/
+*.db/
+.db/
 build/
+target/
+__pycache__/
+*.pyc
+bin_*
+*.wasm
+*.wasm.gz
 *.o
 *.log
+packages/hardening/pkg_probe/vendor/
 .DS_Store

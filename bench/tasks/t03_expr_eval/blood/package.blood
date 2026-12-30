@@ -1,0 +1,5 @@
+Package {
+    name: "t03_expr_eval"
+    version: "0.1.0"
+    entry: "t03_expr_eval.main"
+}

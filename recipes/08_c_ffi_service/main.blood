@@ -1,0 +1,50 @@
+namespace r08_c_ffi_service
+
+// Raw C binding (isolated inside this package)
+priv extern service Crc32Native {
+    fn crc32(data: [u8]) -> u32 = "forge_crc32"
+}
+
+// Clean typed Blood service interface exposed to callers
+pub service Checksum {
+    fn crc32(data: [u8]) -> u32
+}
+
+// Production layer backed by C
+pub layer Checksum.Native: Checksum needs { Crc32Native } {
+    fn crc32(data: [u8]) -> u32 {
+        Crc32Native.crc32(data)
+    }
+}
+
+// Pure Blood test/fake layer (no C calls needed in unit tests!)
+pub layer Checksum.Fake: Checksum {
+    fn crc32(data: [u8]) -> u32 {
+        data.len().to_u32() ^ 0xDEADBEEF
+    }
+}
+
+pub fn tagged_checksum(payload: [u8]) -> u32 needs { Checksum } {
+    Checksum.crc32(payload)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Crc32Native, Checksum.Native } {
+        // Known IEEE CRC32 test vector: crc32("123456789") == 0xCBF43926 (3421780262)
+        let c = tagged_checksum(b"123456789")
+        std.sys.Stdio.write_out("crc32=$c\n")?
+    }
+}
+
+test "C FFI native layer matches standard IEEE CRC32 vector" {
+    provide { Crc32Native, Checksum.Native } {
+        assert tagged_checksum(b"123456789") == 0xCBF43926u32
+        assert tagged_checksum(b"") == 0u32
+    }
+}
+
+test "Fake layer swaps out C dependency cleanly" {
+    provide { Checksum.Fake } {
+        assert tagged_checksum(b"abcd") == (4u32 ^ 0xDEADBEEF)
+    }
+}

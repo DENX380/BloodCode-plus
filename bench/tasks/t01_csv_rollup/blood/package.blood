@@ -1,0 +1,5 @@
+Package {
+    name: "t01_csv_rollup"
+    version: "0.1.0"
+    entry: "t01_csv_rollup.main"
+}

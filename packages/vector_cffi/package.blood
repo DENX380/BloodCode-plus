@@ -1,0 +1,13 @@
+Package {
+    name: "vector_cffi"
+    version: "0.1.0"
+    entry: "vector_cffi.main"
+    ffi: Ffi {
+        symbols: ["forge_vec_cosine", "forge_vec_topk_cosine"]
+        common: Link {
+            c_sources: ["native/vec_kernel.c"]
+            c_flags: ["-O3"]
+            libs: ["m"]
+        }
+    }
+}

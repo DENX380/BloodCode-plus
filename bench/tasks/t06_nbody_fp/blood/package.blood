@@ -1,0 +1,5 @@
+Package {
+    name: "t06_nbody_fp"
+    version: "0.1.0"
+    entry: "t06_nbody_fp.main"
+}

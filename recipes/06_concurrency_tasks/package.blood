@@ -1,0 +1,5 @@
+Package {
+    name: "r06_concurrency_tasks"
+    version: "0.1.0"
+    entry: "r06_concurrency_tasks.main"
+}

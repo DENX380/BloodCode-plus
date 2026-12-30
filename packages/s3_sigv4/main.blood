@@ -1,0 +1,252 @@
+namespace s3_sigv4
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Credentials {
+    access_key: str,
+    secret_key: str,
+    aws_region: str,
+    service_name: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KvPair {
+    key: str,
+    val: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SignRequest {
+    method: str,
+    host: str,
+    path: str,
+    query: Vec<KvPair>,
+    amz_date: str,
+    payload: str,
+    creds: Credentials,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SignedResult {
+    payload_sha256: str,
+    canonical_request: str,
+    string_to_sign: str,
+    signature: str,
+    authorization: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum S3Error {
+    NotFound,
+    Io,
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 65u8 + (n - 10u8) }
+}
+
+/// AWS SigV4 RFC 3986 percent encoding (encodes `/` only when `encode_slash` is true).
+pub fn uri_encode(input: str, encode_slash: bool) -> str {
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    for b in bytes {
+        if is_unreserved(b) || (!encode_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_digit(b >> 4u8))
+            out.push_byte(hex_upper_digit(b & 15u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn canonical_query_string(query: Vec<KvPair>) -> str {
+    let encoded: Vec<KvPair> = Vec.with_capacity(query.len())
+    for q in query {
+        encoded.push(KvPair {
+            key: uri_encode(q.key, true),
+            val: uri_encode(q.val, true),
+        })
+    }
+    encoded.sort_by { a, b =>
+        match a.key.cmp(b.key) {
+            .Equal => a.val.cmp(b.val),
+            other => other,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < encoded.len() {
+        if i > 0 { out.push_byte('&') }
+        out.push_str(encoded[i].key)
+        out.push_byte('=')
+        out.push_str(encoded[i].val)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute complete AWS Signature Version 4 headers for an S3/R2/MinIO request.
+pub fn sign_request(req: SignRequest) -> SignedResult {
+    let payload_bytes: [u8] = req.payload
+    let payload_hash = std.enc.hex_32(std.crypto.sha256(payload_bytes))
+    let canon_uri = if req.path.is_empty() { "/" } else { uri_encode(req.path, false) }
+    let canon_qs = canonical_query_string(req.query)
+    let date_stamp = if req.amz_date.len() >= 8 { req.amz_date[0..8].clone() } else { req.amz_date.clone() }
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+
+    let canon_headers = "host:${req.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:${req.amz_date}\n"
+    let canonical_request = "${req.method}\n$canon_uri\n$canon_qs\n$canon_headers\n$signed_headers\n$payload_hash"
+
+    let canon_req_bytes: [u8] = canonical_request
+    let canon_req_hash = std.enc.hex_32(std.crypto.sha256(canon_req_bytes))
+    let scope = "$date_stamp/${req.creds.aws_region}/${req.creds.service_name}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${req.amz_date}\n$scope\n$canon_req_hash"
+
+    let k_secret_str = "AWS4${req.creds.secret_key}"
+    let k_secret: [u8] = k_secret_str
+    let d_bytes: [u8] = date_stamp
+    let r_bytes: [u8] = req.creds.aws_region
+    let s_bytes: [u8] = req.creds.service_name
+    let req_tag: [u8] = "aws4_request"
+    let sts_bytes: [u8] = string_to_sign
+
+    let k_date = std.crypto.hmac_sha256(k_secret, d_bytes)
+    let k_region = std.crypto.hmac_sha256(k_date, r_bytes)
+    let k_service = std.crypto.hmac_sha256(k_region, s_bytes)
+    let k_signing = std.crypto.hmac_sha256(k_service, req_tag)
+    let sig_bytes = std.crypto.hmac_sha256(k_signing, sts_bytes)
+    let signature = std.enc.hex_32(sig_bytes)
+
+    let authorization = "AWS4-HMAC-SHA256 Credential=${req.creds.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    SignedResult {
+        payload_sha256: payload_hash,
+        canonical_request: canonical_request,
+        string_to_sign: string_to_sign,
+        signature: signature,
+        authorization: authorization,
+    }
+}
+
+/// Typed S3 object-storage service interface (swappable between live HTTP and in-memory MemFs).
+pub service ObjectStore {
+    fn put_object(bucket: str, key: str, body: str) fails { S3Error }
+    fn get_object(bucket: str, key: str) -> str fails { S3Error }
+    fn delete_object(bucket: str, key: str) fails { S3Error }
+}
+
+/// Deterministic in-memory S3 layer backed by `std.sys.Fs` (works with `std.sys.MemFs`).
+pub layer ObjectStore.FsBacked: ObjectStore needs { std.sys.Fs } {
+    fn put_object(bucket: str, key: str, body: str) fails { S3Error } {
+        let dir = "/s3/$bucket"
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/$key", body)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+    }
+    fn get_object(bucket: str, key: str) -> str fails { S3Error } {
+        let p = "/s3/$bucket/$key"
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => fail .Io }
+        if !exists { fail .NotFound }
+        try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io,
+            std.Malformed { .. } => fail .Io,
+        }
+    }
+    fn delete_object(bucket: str, key: str) fails { S3Error } {
+        let p = "/s3/$bucket/$key"
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => fail .Io }
+        if !exists { fail .NotFound }
+        try {
+            std.sys.Fs.remove(p)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+    }
+}
+
+pub fn roundtrip_demo() -> str needs { ObjectStore } fails { S3Error } {
+    ObjectStore.put_object("demo", "hello.txt", "world")?
+    ObjectStore.get_object("demo", "hello.txt")?
+}
+
+/// CLI entrypoint: reads SignRequest JSON on stdin, emits SignedResult JSON on stdout (for differential oracle tests).
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ok = try {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        if raw.trim().is_empty() {
+            let demo_ok = provide { std.sys.MemFs, ObjectStore.FsBacked } {
+                let res: Result<str, S3Error> = try roundtrip_demo()
+                res is .Ok(v) && v == "world"
+            }
+            if demo_ok {
+                std.sys.Stdio.write_out("ok\n")?
+                true
+            } else {
+                false
+            }
+        } else {
+            let req = std.json.decode<SignRequest>(raw)?
+            let signed = sign_request(req)
+            let out = std.json.encode(signed)
+            std.sys.Stdio.write_out("$out\n")?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "AWS official SigV4 GET S3 object test vector" {
+    let req = SignRequest {
+        method: "GET",
+        host: "examplebucket.s3.amazonaws.com",
+        path: "/test.txt",
+        query: [],
+        amz_date: "20130524T000000Z",
+        payload: "",
+        creds: Credentials {
+            access_key: "AKIAIOSFODNN7EXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            aws_region: "us-east-1",
+            service_name: "s3",
+        },
+    }
+    let res = sign_request(req)
+    // Official SHA-256 of empty payload
+    assert res.payload_sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert res.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request")
+    assert res.signature.len() == 64
+}
+
+test "ObjectStore.FsBacked with MemFs supports full offline CRUD" {
+    provide { std.sys.MemFs, ObjectStore.FsBacked } {
+        assert roundtrip_demo()? == "world"
+        ObjectStore.delete_object("demo", "hello.txt")?
+        let missing = try {
+            let _ = ObjectStore.get_object("demo", "hello.txt")?
+            false
+        } catch {
+            S3Error.NotFound => true,
+            S3Error.Io => false,
+        }
+        assert missing
+    }
+}

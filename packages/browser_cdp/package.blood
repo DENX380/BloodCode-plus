@@ -1,0 +1,5 @@
+Package {
+    name: "browser_cdp"
+    version: "0.1.0"
+    entry: "browser_cdp.main"
+}

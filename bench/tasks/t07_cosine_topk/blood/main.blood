@@ -1,0 +1,85 @@
+namespace t07_cosine_topk
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let n: u64 = match std.sys.Env.arg(0) {
+        .Some(s) => try { std.text.parse_u64(s)? } catch { std.Malformed { .. } => 500u64, std.Overflow { .. } => 500u64 },
+        .None => 500u64,
+    }
+    let dim: u64 = 64
+    let mat: Vec<f32> = Vec.with_capacity(n * dim)
+    let st: u32 = 1u32
+    let total = n * dim
+    let i: u64 = 0
+    while i < total {
+        st = st.wrapping_mul(1103515245u32).wrapping_add(12345u32)
+        let v = ((((st >> 16) % 2001u32).to_i64() - 1000).to_f64() * 0.001).to_f32()
+        mat.push(v)
+        i += 1
+    }
+    let q: Vec<f32> = Vec.with_capacity(dim)
+    let qn2: f32 = 0.0f32
+    let j: u64 = 0
+    while j < dim {
+        let delta = (0.05 * ((j % 5).to_i64() - 2).to_f64()).to_f32()
+        let qv = mat[j] + delta
+        q.push(qv)
+        qn2 += qv * qv
+        j += 1
+    }
+    let qn = std.f32.sqrt(qn2)
+    let top_id = Vec.filled<u64>(5, 0u64)
+    let top_sc = Vec.filled<f32>(5, -2.0f32)
+    let filled: u64 = 0
+    let mview = mat.view_of()
+    let qview = q.view_of()
+
+    let row: u64 = 0
+    while row < n {
+        let rslice = mview[row * dim..(row + 1) * dim]
+        let dot: f32 = 0.0f32
+        let rn2: f32 = 0.0f32
+        let d: u64 = 0
+        while d < dim {
+            let rv = rslice[d]
+            dot += rv * qview[d]
+            rn2 += rv * rv
+            d += 1
+        }
+        let denom = std.f32.sqrt(rn2) * qn
+        let sc: f32 = if denom > 1.0e-12f32 { dot / denom } else { 0.0f32 }
+        let pos = filled
+        while pos > 0 {
+            let ps = top_sc[pos - 1]
+            let pi = top_id[pos - 1]
+            if sc > ps || (sc == ps && row < pi) {
+                if pos < 5 {
+                    top_sc[pos] = ps
+                    top_id[pos] = pi
+                }
+                pos -= 1
+            } else {
+                break
+            }
+        }
+        if pos < 5 {
+            top_sc[pos] = sc
+            top_id[pos] = row
+            if filled < 5 { filled += 1 }
+        }
+        row += 1
+    }
+
+    let ok = try {
+        let k: u64 = 0
+        while k < filled {
+            let tid = top_id[k]
+            let sm = (top_sc[k].to_f64() * 1000.0).to_i64()
+            std.sys.Stdio.write_out("$tid:$sm\n")?
+            k += 1
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0 } else { 1 }
+}

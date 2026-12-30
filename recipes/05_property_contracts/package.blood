@@ -1,0 +1,5 @@
+Package {
+    name: "r05_property_contracts"
+    version: "0.1.0"
+    entry: "r05_property_contracts.main"
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "t07_cosine_topk"
+    version: "0.1.0"
+    entry: "t07_cosine_topk.main"
+}

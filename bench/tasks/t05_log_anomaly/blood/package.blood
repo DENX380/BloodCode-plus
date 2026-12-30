@@ -1,0 +1,5 @@
+Package {
+    name: "t05_log_anomaly"
+    version: "0.1.0"
+    entry: "t05_log_anomaly.main"
+}

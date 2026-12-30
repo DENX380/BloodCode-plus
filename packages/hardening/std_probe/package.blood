@@ -1,0 +1,5 @@
+Package {
+    name: "std_probe"
+    version: "0.1.0"
+    entry: "std_probe.main"
+}

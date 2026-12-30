@@ -1,0 +1,5 @@
+Package {
+    name: "html_dom"
+    version: "0.1.0"
+    entry: "html_dom.main"
+}

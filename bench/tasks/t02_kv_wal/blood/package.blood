@@ -1,0 +1,5 @@
+Package {
+    name: "t02_kv_wal"
+    version: "0.1.0"
+    entry: "t02_kv_wal.main"
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "colstore_cffi"
+    version: "0.1.0"
+    entry: "colstore_cffi.main"
+    ffi: Ffi {
+        symbols: ["forge_col_groupby_agg", "forge_col_topk_groups"]
+        common: Link {
+            c_sources: ["native/col_engine.c"]
+            c_flags: ["-O3"]
+            libs: ["m"]
+        }
+    }
+}
