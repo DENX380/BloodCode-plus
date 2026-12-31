@@ -167,6 +167,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
         "$SEED_BLOOD" test compiler/drive/test_run/verdict_env_drift_tests.blood -k "verdict env tables"
     fi
     if has_patch "0005"; then "$SEED_BLOOD" test compiler/own/strict_tests.blood -k "LinearCopy"; fi
+    if has_patch "0006"; then "$SEED_BLOOD" test compiler/diag/render/hints_tests.blood; fi
 fi
 
 # 6. Build patched self-hosted BloodCode+ compiler + matching std-store

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Side-by-side end-to-end verification of BloodCode+ compiler patches (P1, P2, P3):
+Side-by-side end-to-end verification of BloodCode+ compiler patches (P1, P2, P3, P6):
 Compares stock `blood` against patched `blood-custom` (from $BLOOD_CUSTOM_BIN,
 ~/.blood-code-plus/bin/blood, or ./build/blood-custom).
 """
@@ -172,8 +172,38 @@ def verify_p3():
     print("[PASS] P3 verified: VM verdict caching achieved massive speedup!\n")
 
 
+def verify_p6():
+    print("=== P6 Verification: Cross-Language Dot-Call Hints (Python/JS/C++/Go -> Blood) ===")
+    cases = [
+        ('let s = "hi"; let _ = s.length()', ".len()"),
+        ('let s = " hi "; let _ = s.strip()', "s.trim()"),
+        ('let s = "a\\nb"; let _ = s.split_lines()', "std.text.lines"),
+        ('let s = "abc"; let _ = s.startsWith("a")', "starts_with"),
+        ('let s = "abc"; let _ = s.indexOf("b")', "std.text.find"),
+        ('let v: Vec<u64> = []; v.push_back(1)', "v.push(x)"),
+        ('let m: Map<str, u64> = {}; let _ = m.has_key("a")', "m.contains(key)"),
+    ]
+    for stmt, expect in cases:
+        tmp = Path(tempfile.mkdtemp(prefix="bcp_p6_"))
+        try:
+            (tmp / "package.blood").write_text('Package {\n    name: "p6"\n    version: "0.1.0"\n}\n')
+            (tmp / "main.blood").write_text(f"namespace p6\npub fn demo() {{\n    {stmt}\n}}\n")
+            _, _, out_s = run([STOCK, "--db", str(tmp / ".db_s"), "check"], tmp, allow_fail=True)
+            _, _, out_c = run([CUSTOM, "--db", str(tmp / ".db_c"), "check"], tmp, allow_fail=True)
+            s_has = (expect in out_s)
+            c_has = (expect in out_c)
+            assert c_has, f"P6 missed expected hint `{expect}` for `{stmt}`:\n{out_c}"
+            print(f"  `{stmt}`")
+            print(f"    stock : {'HIT' if s_has else 'NO HINT'}")
+            print(f"    custom: {'HIT' if c_has else 'NO HINT'} -> contains `{expect}`")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print(f"[PASS] P6 verified across all {len(cases)} cross-language method hallucinations!\n")
+
+
 if __name__ == "__main__":
     verify_p1()
     verify_p2()
     verify_p3()
+    verify_p6()
     print("ALL COMPILER PATCH VERIFICATIONS PASSED!")

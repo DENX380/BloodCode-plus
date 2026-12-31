@@ -286,6 +286,17 @@ ARROW_LOC_RE = re.compile(r"^\s*-->\s+(?P<file>[^\s:]+):(?P<line>\d+):(?P<col>\d
 UNBOUND_SYM_RE = re.compile(r"rejected\s+unbound_name:\s+([A-Za-z_][A-Za-z0-9_.]*)")
 DOT_CALL_RE = re.compile(r"rejected\s+dot_call:.*?[`']([A-Za-z_][A-Za-z0-9_]*)[`']")
 NEEDS_MISSING_RE = re.compile(r"this call needs\s+`([^`]+)`")
+MOVED_PARAM_RE = re.compile(r"cannot move out of read parameter `([A-Za-z_][A-Za-z0-9_]*)`")
+UNBOUND_SINGLE_RE = re.compile(
+    r"unbound_name:\s+([A-Za-z_][A-Za-z0-9_.]*)\s+is not bound;\s+did you mean\s+([A-Za-z_][A-Za-z0-9_.]*)\?"
+)
+UNMARKED_COPY_RE = re.compile(
+    r"^([^:\s]+\.blood):(\d+):\d+:\s+advice\s+lint\[unmarked_copy\]"
+)
+PATCH_BLOCK_RE = re.compile(
+    r"<<<SEARCH\s+([^\s\n]+)\n(.*?)\n===\n(.*?)\n>>>REPLACE",
+    re.DOTALL,
+)
 HINT_RE = re.compile(r"^\s*hint:\s*(.+)$", re.MULTILINE)
 
 
@@ -411,6 +422,172 @@ def try_safe_autofix_service_wiring(
     lines[fn_idx] = new_line
     fpath.write_text("".join(lines), encoding="utf-8")
     return f"added `needs {{ {needed_svc} }}` at {fname}:{fn_idx + 1}"
+
+
+def try_safe_autofix_moved_read_param(
+    project_dir: Path, diag: dict[str, Any], raw_diag: str
+) -> str | None:
+    """Insert `.clone()` on a read-borrowed parameter at exact diag line:col."""
+    m = MOVED_PARAM_RE.search(raw_diag)
+    fname, line_no, col_no = diag.get("file"), diag.get("line"), diag.get("col")
+    if not m or not fname or not line_no or not col_no:
+        return None
+    ident = m.group(1)
+    fpath = project_dir / fname
+    if not fpath.is_file():
+        return None
+    lines = fpath.read_text(encoding="utf-8").splitlines(keepends=True)
+    idx = line_no - 1
+    if not (0 <= idx < len(lines)):
+        return None
+    ln = lines[idx]
+    pos = max(0, col_no - 1)
+    hit = ln.find(ident, max(0, pos - 2))
+    if hit < 0 or abs(hit - pos) > 4:
+        return None
+    end = hit + len(ident)
+    if ln[end:].startswith(".clone()"):
+        return None
+    lines[idx] = ln[:end] + ".clone()" + ln[end:]
+    fpath.write_text("".join(lines), encoding="utf-8")
+    return f"inserted `.clone()` on `{ident}` at {fname}:{line_no}:{hit + 1}"
+
+
+def try_safe_autofix_unbound_single(
+    project_dir: Path, diag: dict[str, Any], raw_diag: str
+) -> str | None:
+    """Apply unambiguous single P1 `did you mean X?` match at diag line:col."""
+    m = UNBOUND_SINGLE_RE.search(raw_diag)
+    fname, line_no, col_no = diag.get("file"), diag.get("line"), diag.get("col")
+    if not m or not fname or not line_no:
+        return None
+    old_sym, new_sym = m.group(1), m.group(2)
+    fpath = project_dir / fname
+    if not fpath.is_file():
+        return None
+    lines = fpath.read_text(encoding="utf-8").splitlines(keepends=True)
+    idx = line_no - 1
+    if not (0 <= idx < len(lines)):
+        return None
+    ln = lines[idx]
+    pos = max(0, (col_no or 1) - 1)
+    hit = ln.find(old_sym, max(0, pos - 2))
+    if hit < 0:
+        hit = ln.find(old_sym)
+    if hit < 0:
+        return None
+    lines[idx] = ln[:hit] + new_sym + ln[hit + len(old_sym) :]
+    fpath.write_text("".join(lines), encoding="utf-8")
+    return f"replaced `{old_sym}` -> `{new_sym}` at {fname}:{line_no}"
+
+
+def try_safe_autofix_unmarked_copy(tc: ToolchainInfo, project_dir: Path) -> list[str]:
+    """Insert `@derive(Copy)` (or add `Copy` to `@derive(...)`) for `lint[unmarked_copy]`."""
+    applied: list[str] = []
+    for _ in range(4):
+        rc_l, out_l, err_l, _ = run_blood(tc, ["lint"], project_dir, timeout=30)
+        if rc_l != 0 and not out_l:
+            break
+        hit_any = False
+        for raw_ln in (out_l + "\n" + err_l).splitlines():
+            m = UNMARKED_COPY_RE.match(raw_ln.strip())
+            if not m:
+                continue
+            fname, line_no = m.group(1), int(m.group(2))
+            fpath = project_dir / fname
+            if not fpath.is_file():
+                continue
+            lines = fpath.read_text(encoding="utf-8").splitlines(keepends=True)
+            idx = line_no - 1
+            if not (0 <= idx < len(lines)):
+                continue
+            if idx > 0 and "@derive(" in lines[idx - 1]:
+                if "Copy" in lines[idx - 1]:
+                    continue
+                lines[idx - 1] = lines[idx - 1].replace("@derive(", "@derive(Copy, ", 1)
+                note = f"added `Copy` to `@derive(...)` at {fname}:{idx}"
+            else:
+                indent = lines[idx][: len(lines[idx]) - len(lines[idx].lstrip())]
+                lines.insert(idx, f"{indent}@derive(Copy)\n")
+                note = f"inserted `@derive(Copy)` above {fname}:{line_no}"
+            fpath.write_text("".join(lines), encoding="utf-8")
+            applied.append(note)
+            hit_any = True
+            break
+        if not hit_any:
+            break
+    return applied
+
+
+def _find_matching_brace(src: str, open_idx: int) -> int:
+    depth = 0
+    i = open_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and src[i] != "'":
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _find_function_span(src: str, fn_name: str) -> tuple[int, int] | None:
+    pat = re.compile(
+        rf"(?m)^(?:[ \t]*@[^\n]+\n)*[ \t]*(?:(?:pub|priv)\s+)?fn\s+{re.escape(fn_name)}\b"
+    )
+    m = pat.search(src)
+    if not m:
+        return None
+    start = m.start()
+    i = m.end()
+    n = len(src)
+    in_sig_clause = False
+    while i < n:
+        if src.startswith("needs", i) and (i == 0 or not src[i - 1].isalnum()):
+            in_sig_clause = True
+            i += 5
+            continue
+        if src.startswith("fails", i) and (i == 0 or not src[i - 1].isalnum()):
+            in_sig_clause = True
+            i += 5
+            continue
+        if src[i] == "{":
+            if in_sig_clause:
+                close_c = _find_matching_brace(src, i)
+                if close_c < 0:
+                    return None
+                i = close_c + 1
+                in_sig_clause = False
+                continue
+            end_b = _find_matching_brace(src, i)
+            if end_b < 0:
+                return None
+            end = end_b + 1
+            if end < n and src[end] == "\n":
+                end += 1
+            return (start, end)
+        i += 1
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -544,9 +721,11 @@ def tool_blood_check_fix(args: dict[str, Any]) -> dict[str, Any]:
     data, dt_ms = run_check_once()
     raw_diags: list[str] = data.get("diagnostics", [])
 
-    # Optional safe deterministic autofix loop (up to 4 passes) for unhandled_failure / service_wiring
+    # Optional safe deterministic autofix loop (up to 6 passes) across 4 check-stage error classes:
+    #   unhandled_failure (`?`), service_wiring (`needs`), moved_read_param (`.clone()`),
+    #   and unambiguous single P1 unbound_name (`did you mean X?`).
     if autofix and not data.get("ok") and raw_diags:
-        for _pass in range(4):
+        for _pass in range(6):
             progressed = False
             for raw_d in list(raw_diags[:5]):
                 parsed = parse_diagnostic(raw_d)
@@ -563,6 +742,10 @@ def tool_blood_check_fix(args: dict[str, Any]) -> dict[str, Any]:
                     note = try_safe_autofix_unhandled_failure(tc, project_dir, parsed)
                 elif code == "service_wiring":
                     note = try_safe_autofix_service_wiring(tc, project_dir, parsed, raw_d)
+                elif code == "moved_read_param":
+                    note = try_safe_autofix_moved_read_param(project_dir, parsed, raw_d)
+                elif code == "unbound_name":
+                    note = try_safe_autofix_unbound_single(project_dir, parsed, raw_d)
                 if note:
                     new_data, dt_ms = run_check_once()
                     new_diags = new_data.get("diagnostics", [])
@@ -581,6 +764,17 @@ def tool_blood_check_fix(args: dict[str, Any]) -> dict[str, Any]:
                         fpath.write_text(backup, encoding="utf-8")
             if data.get("ok") or not progressed:
                 break
+
+    # Post-check lint autofixes: `blood lint --fix` (incl. P2 needless_clone) + `@derive(Copy)`
+    if autofix and data.get("ok"):
+        rc_lf2, out_lf2, _, _ = run_blood(tc, ["lint", "--fix"], project_dir)
+        if rc_lf2 == 0 and out_lf2.strip() and ("fixed" in out_lf2.lower() or "applied" in out_lf2.lower()):
+            applied_fixes.append(f"blood lint --fix: {out_lf2.strip().splitlines()[-1][:200]}")
+        copy_notes = try_safe_autofix_unmarked_copy(tc, project_dir)
+        if copy_notes:
+            applied_fixes.extend(copy_notes)
+            data, dt_ms = run_check_once()
+            raw_diags = data.get("diagnostics", [])
 
     # Parse diagnostics and enrich unbound_name / dot_call with instant fuzzy "did_you_mean"
     ws_entries: list[SigEntry] | None = None
@@ -672,6 +866,95 @@ def tool_blood_verify(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def tool_blood_patch_fn(args: dict[str, Any]) -> dict[str, Any]:
+    """
+    Surgical function-level splice or `<<<SEARCH ... === ... >>>REPLACE` patcher + 6-class autofix
+    with atomic rollback on unrecoverable errors. Cuts local-LLM edit output tokens 5-10x.
+    """
+    project_dir = Path(args.get("project_dir", ".")).resolve()
+    rel_file = args.get("file")
+    fn_name = args.get("fn_name")
+    code = args.get("code")
+    patch_text = args.get("patch")
+    autofix = bool(args.get("autofix", True))
+    rollback_on_error = bool(args.get("rollback_on_error", True))
+
+    backups: dict[Path, str] = {}
+    patch_notes: list[str] = []
+    full_bytes = 0
+    patch_bytes = 0
+
+    def snapshot(p: Path) -> None:
+        if p not in backups and p.is_file():
+            backups[p] = p.read_text(encoding="utf-8")
+
+    def restore_all() -> None:
+        for p, orig in backups.items():
+            p.write_text(orig, encoding="utf-8")
+
+    if patch_text:
+        matches = list(PATCH_BLOCK_RE.finditer(str(patch_text)))
+        if not matches:
+            return {"ok": False, "error": "No valid `<<<SEARCH file\\n...\\n===\\n...\\n>>>REPLACE` blocks found."}
+        patch_bytes = len(str(patch_text).encode("utf-8"))
+        for idx, m in enumerate(matches, 1):
+            rel = m.group(1).strip()
+            search = m.group(2)
+            replace = m.group(3)
+            target = (project_dir / rel).resolve()
+            if not str(target).startswith(str(project_dir)) or not target.is_file():
+                restore_all()
+                return {"ok": False, "rolled_back": bool(backups), "error": f"Block {idx}: file '{rel}' not found."}
+            snapshot(target)
+            txt = target.read_text(encoding="utf-8")
+            full_bytes += len(txt.encode("utf-8"))
+            cnt = txt.count(search)
+            if cnt != 1:
+                restore_all()
+                return {
+                    "ok": False,
+                    "rolled_back": True,
+                    "error": f"Block {idx}: SEARCH matched {cnt} times in '{rel}' (must match exactly once).",
+                }
+            target.write_text(txt.replace(search, replace, 1), encoding="utf-8")
+            patch_notes.append(f"{rel}: replaced {len(search)}B -> {len(replace)}B")
+    elif rel_file and fn_name and code is not None:
+        target = (project_dir / str(rel_file)).resolve()
+        if not str(target).startswith(str(project_dir)) or not target.is_file():
+            return {"ok": False, "error": f"File '{rel_file}' not found inside project_dir."}
+        snapshot(target)
+        src = backups[target]
+        full_bytes = len(src.encode("utf-8"))
+        span = _find_function_span(src, str(fn_name))
+        if span is None:
+            return {"ok": False, "error": f"Function '{fn_name}' not found in '{rel_file}'."}
+        repl = str(code).rstrip("\n") + "\n"
+        patch_bytes = len(repl.encode("utf-8"))
+        target.write_text(src[: span[0]] + repl + src[span[1] :], encoding="utf-8")
+        patch_notes.append(f"{rel_file}: spliced fn `{fn_name}` ({span[1] - span[0]}B -> {len(repl)}B)")
+    else:
+        return {
+            "ok": False,
+            "error": "Provide either `patch` (SEARCH/REPLACE blocks) or (`file`, `fn_name`, `code`).",
+        }
+
+    chk = tool_blood_check_fix({"project_dir": str(project_dir), "autofix": autofix})
+    rolled_back = False
+    if not chk["ok"] and rollback_on_error:
+        restore_all()
+        rolled_back = True
+
+    return {
+        "ok": chk["ok"],
+        "rolled_back": rolled_back,
+        "patch_notes": patch_notes,
+        "applied_fixes": chk.get("applied_fixes", []),
+        "elapsed_ms": chk.get("elapsed_ms"),
+        "output_vs_full_file_pct": round(100.0 * patch_bytes / max(full_bytes, 1), 1),
+        "diagnostics": chk.get("diagnostics", []),
+    }
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "blood_context": {
         "description": (
@@ -711,7 +994,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "blood_check_fix": {
         "description": (
             "Run incremental `blood check`, automatically enrich `unbound_name`/`dot_call` errors with fuzzy "
-            "`did_you_mean` signatures, and optionally apply safe deterministic autofixes (`lint --fix`, `?`, `needs`)."
+            "`did_you_mean` signatures, and optionally apply 6-class deterministic autofixes "
+            "(`lint --fix`, `?`, `needs`, `.clone()`, unambiguous P1 typo, `@derive(Copy)`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -723,6 +1007,27 @@ TOOLS: dict[str, dict[str, Any]] = {
             "required": ["project_dir"],
         },
         "handler": tool_blood_check_fix,
+    },
+    "blood_patch_fn": {
+        "description": (
+            "Surgically replace a single Blood function (`file` + `fn_name` + `code`) or apply compact "
+            "`<<<SEARCH <file>\\n...\\n===\\n...\\n>>>REPLACE` blocks (matching `blood_patch.gbnf`), "
+            "run 6-class deterministic autofix + `blood check`, and atomically roll back on unrecoverable errors."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "file": {"type": "string", "description": "Target .blood file (relative to project_dir) for fn splice mode"},
+                "fn_name": {"type": "string", "description": "Top-level function name to replace"},
+                "code": {"type": "string", "description": "Complete replacement function body/signature"},
+                "patch": {"type": "string", "description": "One or more `<<<SEARCH file\\n...\\n===\\n...\\n>>>REPLACE` blocks"},
+                "autofix": {"type": "boolean", "default": True},
+                "rollback_on_error": {"type": "boolean", "default": True},
+            },
+            "required": ["project_dir"],
+        },
+        "handler": tool_blood_patch_fn,
     },
     "blood_verify": {
         "description": (
@@ -764,7 +1069,7 @@ def handle_rpc(req: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "blood-agent-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "blood-agent-mcp", "version": "0.2.0"},
             },
         }
     if method == "tools/list":

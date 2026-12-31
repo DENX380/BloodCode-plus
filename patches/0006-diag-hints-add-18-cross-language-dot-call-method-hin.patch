@@ -1,0 +1,90 @@
+From 194daa4e153d5b0765f393419d311325c83b5f95 Mon Sep 17 00:00:00 2001
+From: Blood Forge <forge@blood-forge.local>
+Date: Thu, 31 Dec 2026 03:24:30 +0300
+Subject: [PATCH] diag(hints): add 18 cross-language dot-call method hints for
+ local LLM ergonomics
+
+---
+ compiler/diag/render/hints.blood       | 19 +++++++++++++++----
+ compiler/diag/render/hints_tests.blood | 23 +++++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/compiler/diag/render/hints.blood b/compiler/diag/render/hints.blood
+index 5ba9887..c9fcc88 100644
+--- a/compiler/diag/render/hints.blood
++++ b/compiler/diag/render/hints.blood
+@@ -624,8 +624,13 @@ priv fn trait_impl_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str
+ priv struct DotCallHint { priv member: str, priv hint: str }
+ 
+ /// Single migration/typo table for rejected `.method()` calls (`Code.DotCall`).
+-priv const DOT_CALL_HINTS: [DotCallHint; 24] = [
++priv const DOT_CALL_HINTS: [DotCallHint; 29] = [
+     DotCallHint { member: "len", hint: "`x.len()` is the length method on `str`, `[T]`, `[T; N]`, `Vec<T>`, `Map<K, V>`, `Set<T>` and `std.bytes.Bytes`; this receiver declares no `len`, so check its type" },
++    DotCallHint { member: "length", hint: "use `.len()` for length on `str`, `Vec<T>`, `[T]`, `[T; N]`, `Map<K, V>`, `Set<T>` and `std.bytes.Bytes`" },
++    DotCallHint { member: "strip", hint: "use `s.trim()` (or `s.trim_start()` / `s.trim_end()` / `s.trim_view()`) on `str`" },
++    DotCallHint { member: "splitlines", hint: "use `std.text.lines(s)` for `Vec<str>` (or `std.text.lines_views(s)` for zero-copy `Vec<view str>`)" },
++    DotCallHint { member: "startswith", hint: "use `s.starts_with(prefix)` (or `s.ends_with(suffix)`) in snake_case on `str`" },
++    DotCallHint { member: "index_of", hint: "use `std.text.find(s, needle)?` (or `std.text.find_byte_in(s, from, to, b)` for fast byte scanning)" },
+     DotCallHint { member: "count_ones", hint: "use `x.popcount()` on unsigned integers (`u8`, `u16`, `u32`, `u64`); for signed integers convert first (e.g. `x.to_u64().popcount()`)" },
+     DotCallHint { member: "count_zeros", hint: "Blood provides `x.popcount()`, `x.leading_zeros()` and `x.trailing_zeros()` on `u8`/`u16`/`u32`/`u64` — for zero bits on an `N`-bit unsigned integer write `N - x.popcount()` (e.g. `64 - x.popcount()`)" },
+     DotCallHint { member: "is_empty", hint: "`x.is_empty()` is the method on `str`, `[T]`, `[T; N]`, `Vec<T>`, `Map<K, V>`, `Set<T>` and `std.bytes.Bytes`; this receiver declares no `is_empty`, so check its type" },
+@@ -722,16 +727,22 @@ priv fn dot_call_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
+     if identity != "" { return combine_fix_hint(move dep_hint, move identity) }
+     // Guesses that call for the same advice share a row.
+     let member = match raw {
+-        "append" => "extend"
++        "append" | "push_back" => "extend"
+         "bytes" | "to_bytes" => "as_bytes"
+         "char_at" => "byte_at"
++        "endswith" | "endsWith" | "has_suffix" | "startsWith" | "has_prefix" => "startswith"
++        "has_key" | "has" => "contains_key"
++        "indexOf" => "index_of"
+         "into_iter" => "iter"
++        "size" => "length"
++        "split_lines" => "splitlines"
++        "trim_space" => "strip"
+         "substring" | "substr" => "slice"
+         "to_i64" | "to_f64" | "parse_f64" => "to_u64"
+-        "to_lower" => "to_lowercase"
++        "to_lower" | "lowercase" | "lower_case" => "to_lowercase"
+         "to_slice" => "as_slice"
+         "to_str" => "to_string"
+-        "to_upper" => "to_uppercase"
++        "to_upper" | "uppercase" | "upper_case" => "to_uppercase"
+         other => other
+     }
+     let base = for row in DOT_CALL_HINTS {
+diff --git a/compiler/diag/render/hints_tests.blood b/compiler/diag/render/hints_tests.blood
+index 6d53da3..8c8c3ce 100644
+--- a/compiler/diag/render/hints_tests.blood
++++ b/compiler/diag/render/hints_tests.blood
+@@ -222,3 +222,26 @@ test "render hint: .length and .size point to .len() on collections, str, and sl
+         assert diag_hint_pres(variant, .None) == ""
+     }
+ }
++
++test "dot_call_hint guides cross-language LLM method names to exact Blood idioms" {
++    let cases: [(str, str); 9] = [
++        ("length", "`.len()`"),
++        ("size", "`.len()`"),
++        ("push_back", "v.push(x)"),
++        ("strip", "s.trim()"),
++        ("split_lines", "std.text.lines(s)"),
++        ("startsWith", "s.starts_with(prefix)"),
++        ("endsWith", "s.ends_with(suffix)"),
++        ("has_key", "m.contains(key)"),
++        ("indexOf", "std.text.find(s, needle)"),
++    ]
++    for (member, expect) in cases {
++        let d = blood.Diag {
++            code: blood.Code.DotCall,
++            site: blood.Site.Expr { id: 0u32 },
++            args: [blood.DiagArg.Word { text: member.clone() }],
++        }
++        let h = diag_hint_pres(d, .None)
++        assert h.contains(expect)
++    }
++}
+-- 
+2.98.0
+

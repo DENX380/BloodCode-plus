@@ -1,0 +1,48 @@
+# GBNF grammar for llama.cpp constrained decoding:
+# Valid Blood top-level function / struct / test declarations.
+# Blocks Rust/Python muscle-memory syntax (&self, let mut, def, etc.) at token sampling time.
+
+root ::= ws item+
+
+item ::= fn-decl | struct-decl | test-decl
+
+vis ::= ("pub" ws1 | "priv" ws1)?
+attr ::= "@" ident ("(" attr-args ")")? ws
+attr-args ::= [^)\n]+
+
+struct-decl ::=
+  attr* vis ("linear" ws1)? "struct" ws1 upper-ident generic-opt ws "{" ws field-list? "}" ws
+
+field-list ::= field ("," ws field)* ","? ws
+field ::= ("pub" ws1 | "priv" ws1)? ident ws ":" ws type-expr ws
+
+fn-decl ::=
+  attr* vis "fn" ws1 fn-name generic-opt "(" ws param-list? ")" ws ret-opt needs-opt fails-opt block ws
+
+test-decl ::=
+  "test" ws1 "\"" [^"\n]+ "\"" ws block ws
+
+fn-name ::= ident ("." ident)?
+generic-opt ::= ("<" ws [A-Za-z0-9_:, ?.+]+ ">")?
+
+param-list ::= param ("," ws param)* ","? ws
+param ::= ("mut" ws1 | "move" ws1)? ident ws ":" ws type-expr ws
+
+ret-opt ::= ("->" ws type-expr ws)?
+needs-opt ::= ("needs" ws "{" ws path-list "}" ws)?
+fails-opt ::= ("fails" ws "{" ws path-list "}" ws)?
+path-list ::= type-path ("," ws type-path)* ","? ws
+
+type-expr ::= ("view" ws1)? (slice-type | tuple-type | type-path generic-opt)
+slice-type ::= "[" ws type-expr (";" ws [0-9]+)? ws "]"
+tuple-type ::= "(" ws (type-expr ("," ws type-expr)*)? ws ")"
+type-path ::= ident ("." ident)*
+
+block ::= "{" block-body "}"
+block-body ::= (block-chunk | block)*
+block-chunk ::= [^{}]+
+
+ident ::= [a-z_][a-zA-Z0-9_]*
+upper-ident ::= [A-Z][a-zA-Z0-9_]*
+ws ::= [ \t\n\r]*
+ws1 ::= [ \t]+

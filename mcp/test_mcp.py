@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test suite for blood-agent-mcp (JSON-RPC stdio + all 4 tools + autofix)."""
+"""End-to-end test suite for blood-agent-mcp v0.2.0 (JSON-RPC stdio + all 5 tools + 6-class autofix + surgical patch)."""
 
 import json
 import os
@@ -36,8 +36,8 @@ def test_initialize_and_list():
     assert len(resps) == 2
     assert resps[0]["result"]["serverInfo"]["name"] == "blood-agent-mcp"
     names = {t["name"] for t in resps[1]["result"]["tools"]}
-    assert names == {"blood_context", "blood_lookup", "blood_check_fix", "blood_verify"}
-    print("[PASS] MCP initialize + tools/list")
+    assert names == {"blood_context", "blood_lookup", "blood_check_fix", "blood_verify", "blood_patch_fn"}
+    print("[PASS] MCP initialize + tools/list (5 tools, v0.2.0)")
 
 
 def test_fuzzy_lookup():
@@ -169,8 +169,104 @@ def test_check_did_you_mean_and_autofix():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_patch_fn_and_6class_autofix():
+    tmp = Path(tempfile.mkdtemp(prefix="mcp_patch_test_"))
+    try:
+        (tmp / "package.blood").write_text('Package {\n    name: "patch_demo"\n    version: "0.1.0"\n}\n')
+        orig_src = (
+            "namespace patch_demo\n\n"
+            "pub struct Pair { a: u64, b: u64 }\n"
+            "pub struct Tag { name: str }\n\n"
+            "pub fn keep_unchanged(x: u64) -> u64 { x + 1 }\n\n"
+            "pub fn make_tag(s: str) -> Tag {\n"
+            "    Tag { name: s.clone() }\n"
+            "}\n\n"
+            "pub fn wait_five() -> std.time.Duration {\n"
+            "    std.time.seconds(5)\n"
+            "}\n"
+        )
+        (tmp / "main.blood").write_text(orig_src)
+
+        # 1. Surgical function splice introducing `moved_read_param` + `unmarked_copy` on Pair -> autofix heals BOTH!
+        resps = call_mcp_session(
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blood_patch_fn",
+                        "arguments": {
+                            "project_dir": str(tmp),
+                            "file": "main.blood",
+                            "fn_name": "make_tag",
+                            "code": "pub fn make_tag(s: str) -> Tag {\n    Tag { name: s }\n}",
+                            "autofix": True,
+                        },
+                    },
+                },
+                # 2. SEARCH/REPLACE patch introducing P1 typo `std.time.secs` -> autofix replaces with `std.time.seconds`!
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blood_patch_fn",
+                        "arguments": {
+                            "project_dir": str(tmp),
+                            "patch": (
+                                "<<<SEARCH main.blood\n"
+                                "    std.time.seconds(5)\n"
+                                "===\n"
+                                "    std.time.secs(10)\n"
+                                ">>>REPLACE"
+                            ),
+                            "autofix": True,
+                        },
+                    },
+                },
+                # 3. Unrecoverable syntax/type error -> must roll back atomically!
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "blood_patch_fn",
+                        "arguments": {
+                            "project_dir": str(tmp),
+                            "file": "main.blood",
+                            "fn_name": "keep_unchanged",
+                            "code": "pub fn keep_unchanged(x: u64) -> u64 { \"definitely_wrong_type\" }",
+                            "autofix": True,
+                            "rollback_on_error": True,
+                        },
+                    },
+                },
+            ]
+        )
+        r1 = json.loads(resps[0]["result"]["content"][0]["text"])
+        r2 = json.loads(resps[1]["result"]["content"][0]["text"])
+        r3 = json.loads(resps[2]["result"]["content"][0]["text"])
+
+        assert r1["ok"], f"fn splice + moved_read_param/unmarked_copy autofix failed: {r1}"
+        assert any(".clone()" in f for f in r1["applied_fixes"]), r1
+        assert any("@derive(Copy)" in f for f in r1["applied_fixes"]), r1
+        assert r2["ok"], f"SEARCH/REPLACE + P1 unbound_name autofix failed: {r2}"
+        assert any("std.time.seconds" in f for f in r2["applied_fixes"]), r2
+        assert not r3["ok"] and r3["rolled_back"], f"Expected atomic rollback on broken patch: {r3}"
+        final_src = (tmp / "main.blood").read_text("utf-8")
+        assert "x + 1" in final_src and "std.time.seconds(10)" in final_src and "@derive(Copy)" in final_src
+        print(
+            f"[PASS] blood_patch_fn (fn splice + SEARCH/REPLACE + 6-class autofix + atomic rollback)! "
+            f"r1_fixes={r1['applied_fixes']}, r2_fixes={r2['applied_fixes']}, patch_size={r1['output_vs_full_file_pct']}% of file"
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_initialize_and_list()
     test_fuzzy_lookup()
     test_check_did_you_mean_and_autofix()
+    test_patch_fn_and_6class_autofix()
     print("\nALL MCP TESTS PASSED!")
