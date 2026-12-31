@@ -10,17 +10,14 @@ vis ::= ("pub" ws1 | "priv" ws1)?
 attr ::= "@" ident ("(" attr-args ")")? ws
 attr-args ::= [^)\n]+
 
-struct-decl ::=
-  attr* vis ("linear" ws1)? "struct" ws1 upper-ident generic-opt ws "{" ws field-list? "}" ws
+struct-decl ::= attr* vis ("linear" ws1)? "struct" ws1 upper-ident generic-opt ws "{" ws field-list? "}" ws
 
 field-list ::= field ("," ws field)* ","? ws
 field ::= ("pub" ws1 | "priv" ws1)? ident ws ":" ws type-expr ws
 
-fn-decl ::=
-  attr* vis "fn" ws1 fn-name generic-opt "(" ws param-list? ")" ws ret-opt needs-opt fails-opt block ws
+fn-decl ::= attr* vis "fn" ws1 fn-name generic-opt "(" ws param-list? ")" ws ret-opt needs-opt fails-opt block ws
 
-test-decl ::=
-  "test" ws1 "\"" [^"\n]+ "\"" ws block ws
+test-decl ::= "test" ws1 "\"" [^"\n]+ "\"" ws block ws
 
 fn-name ::= ident ("." ident)?
 generic-opt ::= ("<" ws [A-Za-z0-9_:, ?.+]+ ">")?

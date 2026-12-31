@@ -38,6 +38,8 @@ def parse_gbnf(path: Path) -> tuple[dict[str, str], list[str]]:
         if m:
             flush()
             lhs, rhs = m.group(1), m.group(2)
+            if not rhs.strip():
+                errors.append(f"{path.name}:{lineno}: llama.cpp GBNF requires rule '{lhs}' body to start on same line as '::='")
             if lhs in rules:
                 errors.append(f"{path.name}:{lineno}: duplicate rule '{lhs}'")
             cur_lhs = lhs
